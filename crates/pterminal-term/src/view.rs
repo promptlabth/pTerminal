@@ -2885,7 +2885,27 @@ mod run_coalescing_tests {
         }
     }
 
+    /// Installs the Thai mark-shaping font before anything renders, as the
+    /// app does at startup. The font is process-wide and set once, so when
+    /// only `thai_marks_on_a_tall_consonant_are_placed_by_the_font` set it,
+    /// it could land between another test's per-cell and run passes running
+    /// in parallel. Those two passes then placed Thai marks differently, and
+    /// `awkward_content_renders_identically` failed now and then. Every test
+    /// here calls this first, so the font is always set before rendering.
+    fn install_mark_font() {
+        #[cfg(windows)]
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\LeelawUI.ttf") {
+                    crate::shaping::set_mark_shaping_font(Box::leak(bytes.into_boxed_slice()));
+                }
+            });
+        }
+    }
+
     fn fonts(ppp: f32) -> egui::epaint::text::Fonts {
+        install_mark_font();
         egui::epaint::text::Fonts::new(
             ppp,
             8 * 1024,
@@ -2900,6 +2920,7 @@ mod run_coalescing_tests {
     /// Runs `ansi` through a real terminal emulator and snapshots the
     /// resulting viewport the way `TerminalBackend::sync` does.
     fn render_content(ansi: &str) -> RenderableContent {
+        install_mark_font();
         let mut term = Term::new(Config::default(), &Dim, Noop);
         let mut parser: Processor = Processor::new();
         parser.advance(&mut term, ansi.as_bytes());
@@ -3140,7 +3161,7 @@ mod run_coalescing_tests {
     #[test]
     fn thai_marks_on_a_tall_consonant_are_placed_by_the_font() {
         let thai = std::fs::read(r"C:\Windows\Fonts\LeelawUI.ttf").expect("Leelawadee UI");
-        crate::shaping::set_mark_shaping_font(Box::leak(thai.clone().into_boxed_slice()));
+        install_mark_font();
         let mut defs = egui::FontDefinitions::default();
         defs.font_data.insert("thai".into(), egui::FontData::from_owned(thai).into());
         defs.families.entry(egui::FontFamily::Monospace).or_default().push("thai".into());
