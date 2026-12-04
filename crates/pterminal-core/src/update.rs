@@ -14,8 +14,9 @@ use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 
 /// GitHub coordinates of the repo whose Releases are the update channel.
-/// Fixed when the public repo was created (spec: setup step 1).
-const OWNER: &str = "tao-Isaman";
+/// The repo moved from `tao-Isaman` to the `promptlabth` org; GitHub answers
+/// the old address with a redirect, which the check now follows.
+const OWNER: &str = "promptlabth";
 const REPO: &str = "pTerminal";
 
 /// The release asset the installer workflow uploads, and therefore the only
@@ -117,7 +118,7 @@ pub fn spawn_update_check(local_version: &str) -> Receiver<UpdateInfo> {
     std::thread::spawn(move || {
         let url =
             format!("https://api.github.com/repos/{OWNER}/{REPO}/releases/latest");
-        let Ok(out) = curl_cmd(&["-s", "--max-time", "10", &url]).output() else {
+        let Ok(out) = curl_cmd(&["-sL", "--max-time", "10", &url]).output() else {
             return;
         };
         if !out.status.success() {

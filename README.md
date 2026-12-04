@@ -11,7 +11,7 @@
     <br />
     <a href="#about">About</a>
     ·
-    <a href="https://github.com/tao-Isaman/pTerminal/releases/latest">Download</a>
+    <a href="https://github.com/promptlabth/pTerminal/releases/latest">Download</a>
     ·
     <a href="docs/GUIDE.md">Documentation</a>
     ·
@@ -43,7 +43,7 @@ For more details, see the [User Guide](docs/GUIDE.md).
 ## Download
 
 Download `pTerminal-setup.exe` from the
-[latest release](https://github.com/tao-Isaman/pTerminal/releases/latest).
+[latest release](https://github.com/promptlabth/pTerminal/releases/latest).
 The installer is per-user and needs no administrator rights. It installs to
 `%LOCALAPPDATA%\Programs\pTerminal` and adds that folder to your user `PATH`,
 so `pterminal resume` works from any shell.
@@ -71,7 +71,7 @@ See the [User Guide](docs/GUIDE.md) in this repository. It covers:
 ## Contributing and Developing
 
 If you have ideas or find issues, please open an
-[issue](https://github.com/tao-Isaman/pTerminal/issues) or a pull request.
+[issue](https://github.com/promptlabth/pTerminal/issues) or a pull request.
 
 Build both executables and keep them in the same folder; `pterm_hook.exe`
 must sit next to `pterminal.exe` for agent status and session capture:
