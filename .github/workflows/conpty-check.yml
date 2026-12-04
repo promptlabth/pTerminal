@@ -26,5 +26,11 @@ jobs:
         env:
           PTERMINAL_EXPECT_CONPTY_DLL: "1"
         run: |
-          Copy-Item installer\conpty\* target\debug\deps\
+          # Beside every test binary. Newer Cargo builds them outside
+          # target\debug\deps, so ask Cargo where it put them.
+          cargo test --workspace --no-run --message-format=json |
+            ConvertFrom-Json | Where-Object executable |
+            ForEach-Object { Split-Path -Parent $_.executable } |
+            Sort-Object -Unique |
+            ForEach-Object { Copy-Item installer\conpty\* $_ }
           cargo test --workspace --no-fail-fast
