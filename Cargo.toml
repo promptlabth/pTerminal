@@ -1,6 +1,6 @@
 [package]
 name = "pterminal"
-version = "0.1.31"
+version = "0.1.32"
 edition = "2024"
 # `src/bin/pterm_hook.rs` adds a second binary target; pin `cargo run` to the
 # GUI app so it stays unambiguous without an explicit `--bin`.
