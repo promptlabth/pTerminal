@@ -439,11 +439,6 @@ mod tests {
     /// (which `app::tests`' other helper documents as impossible to end
     /// deterministically from a test).
     ///
-    /// The repaint assertion observes a SEPARATE `egui::Context` from the one
-    /// the terminal was spawned with — `drain_events` uses `ctx` for nothing
-    /// but `request_repaint_after`, and this keeps the terminal's own PTY
-    /// thread (which requests `ZERO` when visible, 250 ms when hidden) from
-    /// contaminating the delays under test.
     #[test]
     fn delivery_queues_the_submit_enter_instead_of_writing_it_inline() {
         use std::time::{Duration, Instant};
@@ -459,32 +454,47 @@ mod tests {
         let tab_id = tab.id;
         let mut app = app_with_tabs(dir.path().to_path_buf(), repo, vec![tab]);
 
+        // No assertion below depends on how fast the machine runs: a slow CI
+        // runner used to spend more than the old 50 ms tolerance inside
+        // `deliver_messages`, or more than `SUBMIT_DELAY` before the first
+        // drain, which flushed the Enter "early".
         let before = Instant::now();
         app.deliver_messages(0);
+        let after = Instant::now();
 
         assert_eq!(app.pending_submit.len(), 1, "the Enter must be queued, not written with the text");
         assert_eq!(app.pending_submit[0].0, tab_id);
         let due = app.pending_submit[0].1;
-        assert!(due > before, "the Enter must be due in the FUTURE, not in the text's own burst");
-        assert!(due <= before + SUBMIT_DELAY + Duration::from_millis(50), "due too far out");
+        assert!(
+            due >= before + SUBMIT_DELAY && due <= after + SUBMIT_DELAY,
+            "the Enter must be due SUBMIT_DELAY after the text, not in the text's own burst",
+        );
 
+        // Re-armed far out, so this drain cannot reach the due time however
+        // slowly it runs.
+        let far = Duration::from_secs(5);
+        app.pending_submit[0].1 = Instant::now() + far;
+        app.drain_events(&eframe::egui::Context::default());
+        assert_eq!(app.pending_submit.len(), 1, "a drain must NOT flush a not-yet-due Enter");
+
+        // A queued Enter schedules its own wake-up at its due time rather than
+        // waiting for `update`'s 500 ms heartbeat. Observed on a fresh context
+        // that only `flush_pending_submit` touches, so no other repaint request
+        // (the persist debounce in `drain_events`, the terminal's PTY thread)
+        // can mask it.
         let repaint_ctx = eframe::egui::Context::default();
         let seen: std::sync::Arc<std::sync::Mutex<Vec<Duration>>> = Default::default();
         let sink = std::sync::Arc::clone(&seen);
         repaint_ctx.set_request_repaint_callback(move |info| sink.lock().unwrap().push(info.delay));
-
-        app.drain_events(&repaint_ctx);
-        assert_eq!(app.pending_submit.len(), 1, "a drain in the same frame must NOT flush a not-yet-due Enter");
+        app.flush_pending_submit(&repaint_ctx);
         let delays: Vec<Duration> = seen.lock().unwrap().clone();
         assert!(
-            // any wake-up sooner than the heartbeat. Not `> ZERO`: egui subtracts the predicted
-            // frame time, so on a slow runner where the Enter is already (almost) due it is "now".
-            delays.iter().any(|d| *d <= SUBMIT_DELAY),
-            "a queued Enter must schedule its own wake-up, not wait for the 500ms heartbeat: {delays:?}",
+            delays.iter().any(|d| *d > far - Duration::from_secs(1) && *d <= far),
+            "a queued Enter must schedule a wake-up for its due time: {delays:?}",
         );
 
-        std::thread::sleep(SUBMIT_DELAY + Duration::from_millis(60));
-        app.drain_events(&repaint_ctx);
+        app.pending_submit[0].1 = Instant::now() - Duration::from_millis(1);
+        app.drain_events(&eframe::egui::Context::default());
         assert!(app.pending_submit.is_empty(), "a due Enter must be flushed");
 
         // The delivered text was typed onto powershell's input line and the
