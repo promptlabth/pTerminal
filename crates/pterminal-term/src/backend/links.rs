@@ -175,8 +175,10 @@ fn file_uri_path(rest: &str) -> Option<String> {
     }
     let path = String::from_utf8(bytes).ok()?;
     // `/C:/x` names a drive, not a root directory.
-    let drive = path.as_bytes().get(2) == Some(&b':');
-    Some(if drive { path[1..].to_owned() } else { path })
+    match path.strip_prefix('/') {
+        Some(drive) if drive.as_bytes().get(1) == Some(&b':') => Some(drive.to_owned()),
+        _ => Some(path),
+    }
 }
 
 /// The OSC 8 link of the cell at `point` and the cells around it that share it.
@@ -366,6 +368,17 @@ mod tests {
         assert_eq!(found("at   app/[id]/page.tsx:3").as_deref(), Some("page.tsx"));
         assert_eq!(found("at  \"my docs/b.txt\"").as_deref(), Some("b.txt"));
         assert_eq!(found("at   src/missing.rs"), None);
+    }
+
+    #[test]
+    fn a_malformed_file_link_is_ignored() {
+        for rest in ["é:x", "/é:x", "//", "//host", "///C%3", "///%zz", "///%ff", ""] {
+            if let Some(path) = file_uri_path(rest) {
+                assert_eq!(resolve_existing_file(&path, None), None, "{rest}");
+            }
+        }
+        assert_eq!(file_uri_path("///C:/a%20b").as_deref(), Some("C:/a b"));
+        assert_eq!(file_uri_path("///%5C%5Chost/share/x").and_then(|p| resolve_existing_file(&p, None)), None);
     }
 
     #[test]
