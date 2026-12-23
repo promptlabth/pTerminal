@@ -610,7 +610,7 @@ impl PtApp {
                             .clicked()
                         {
                             self.update_download =
-                                Some(crate::update::spawn_download(info.installer_url.clone()));
+                                Some(crate::update::spawn_download(info.clone()));
                         }
                     }
                 });
