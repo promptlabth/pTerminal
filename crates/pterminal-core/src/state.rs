@@ -78,8 +78,17 @@ pub struct AppState {
     pub active_ws: usize,
 }
 
+/// The state directory: `PTERMINAL_STATE_DIR` when set to an absolute path
+/// (a second copy, or a test run, that must not touch the installed app's
+/// files), else `<config dir>/pterminal`.
 pub fn default_base() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("pterminal")
+    base_from(std::env::var_os("PTERMINAL_STATE_DIR"))
+}
+
+fn base_from(over: Option<std::ffi::OsString>) -> PathBuf {
+    over.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("pterminal"))
 }
 
 fn state_file(base: &Path) -> PathBuf { base.join("state.json") }
@@ -397,6 +406,16 @@ mod tests {
         let (loaded, msg) = load(dir.path());
         assert!(msg.is_none(), "the old state.json must still parse cleanly: {msg:?}");
         assert_eq!(loaded, good, "a failed save must not disturb the previous state");
+    }
+
+    #[test]
+    fn state_dir_override_must_be_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(base_from(Some(dir.path().into())), dir.path());
+        let usual = base_from(None);
+        assert!(usual.ends_with("pterminal"));
+        assert_eq!(base_from(Some("relative".into())), usual);
+        assert_eq!(base_from(Some("".into())), usual);
     }
 
     #[test]
