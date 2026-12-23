@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 /// A log that has reached this size starts over with the next panic.
 const MAX_LOG: u64 = 256 * 1024;
 
+/// Name of threads whose panics are caught and shown where they happened (a
+/// diagram that cannot be drawn), so they are neither logged nor announced.
+pub const CONTAINED_THREAD: &str = "contained";
+
 fn log_file(base: &Path) -> PathBuf {
     base.join("crash.log")
 }
@@ -16,7 +20,9 @@ fn log_file(base: &Path) -> PathBuf {
 pub fn install(base: PathBuf, version: &'static str) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        record(&base, version, info);
+        if std::thread::current().name() != Some(CONTAINED_THREAD) {
+            record(&base, version, info);
+        }
         previous(info);
     }));
 }
@@ -85,6 +91,9 @@ mod tests {
             let t = std::thread::Builder::new().name("crasher".into()).spawn(|| panic!("boom {}", 42));
             assert!(t.unwrap().join().is_err());
         };
+        let contained = std::thread::Builder::new().name(CONTAINED_THREAD.into()).spawn(|| panic!("contained"));
+        assert!(contained.unwrap().join().is_err());
+        assert_eq!(notice(&base), None, "a contained panic is not announced");
         boom();
         assert_eq!(PASSED_ON.load(Ordering::SeqCst), 1);
         let log = std::fs::read_to_string(base.join("crash.log")).unwrap();

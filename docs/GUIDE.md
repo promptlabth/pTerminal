@@ -11,6 +11,7 @@ overview, see the [README](../README.md).
 - [Messaging](#messaging)
 - [File editor](#file-editor)
 - [Orchestrator](#orchestrator)
+- [Drawn answers and previews](#drawn-answers-and-previews)
 - [Subagent tabs](#subagent-tabs)
 - [Terminal shortcuts & mouse](#terminal-shortcuts--mouse)
 - [Keys](#keys)
@@ -70,7 +71,7 @@ and [notification documentation](https://learn.chatgpt.com/docs/config-file/conf
   session start (F2 shows it live).
 - **Thai text** renders throughout (terminal, tab titles, UI) via a glyph fallback to the
   Windows system font Leelawadee UI (or Tahoma), loaded from `%WINDIR%\Fonts` at runtime —
-  pTerminal still ships no font files. Combining marks are drawn by overstrike (egui does
+  pTerminal still ships no text fonts (KaTeX's, for drawn math, are the only ones built in). Combining marks are drawn by overstrike (egui does
   no complex text shaping), which reads fine for normal Thai text.
 - **Symbols** egui's fonts lack (Claude Code's tool-result elbow and spinner frames, among
   others) fall back to the Windows system font Segoe UI Symbol. Any fallback glyph wider than
@@ -216,7 +217,9 @@ the target's own terminal — not a passive inbox the target has to poll.
 ## File editor
 
 Every workspace also has a plain-text editor, side by side with its shell/agent
-tabs — no syntax highlighting, just open/edit/save.
+tabs — no syntax highlighting, just open/edit/save. Markdown, diagrams, diffs and
+images also have a drawn view, see
+[Drawn answers and previews](#drawn-answers-and-previews).
 
 - **Open** — `Ctrl+O` or the tab strip's **`+file`** button (suppressed for the
   Orchestrator, see below) opens a native file picker rooted at the
@@ -322,6 +325,29 @@ other workspace's agents on your behalf.
   outcome in the orchestrator's own tab (or check `status.md`/F2 at any
   point along the way to see what's currently running where).
 
+## Drawn answers and previews
+
+A terminal shows a Mermaid diagram or a formula as its source. pTerminal can draw it:
+
+- **Answers panel** — **F3**, or **`answer`** in the tab strip, opens a panel with the
+  active Claude Code tab's last answer. The button reads `answer *` when that answer has
+  a diagram, a display formula or a diff in it. `<` and `>` page through up to 30 earlier
+  answers; the panel follows new ones unless you have paged back. Codex tabs have no
+  answers here, because Codex does not report where its transcript is.
+- **Files** — a Markdown file in the editor has **Edit** and **Preview**. `.mmd`, `.svg`,
+  `.diff`, `.patch` and images (PNG, JPEG, GIF as a still, WebP, BMP, ICO) open drawn. The
+  preview follows the file on disk, so you can watch an agent write it; unsaved edits are
+  never replaced.
+
+Drawn in both: `mermaid` blocks (flowchart, sequence, class, state, ER, gantt, pie, xychart,
+git graph, mindmap and more), `$...$` and `$$...$$` TeX math, `diff` and `svg` blocks, tables
+and, in files, images on disk. Click a figure to enlarge it (drag to move, Ctrl+scroll to zoom, Esc to
+close); right-click copies its source. A figure that cannot be drawn shows the reason and
+its source. Only figures at the top level of a document are drawn, not ones inside a list.
+
+Everything is drawn by pTerminal itself, with no browser and no network: images on the web
+are shown as links. Agents are told about this in `.pterminal/README-agents.md`.
+
 ## Subagent tabs
 
 When an agent uses the Task tool to spawn a Claude Code subagent, a small child tab appears
@@ -375,5 +401,5 @@ whatever the running program itself does with your input:
 
 ## Keys
 Ctrl+T new tab · Ctrl+W close · Ctrl+Tab cycle · Ctrl+1..9 jump · F2 shared context ·
-Ctrl+O open file · Ctrl+S save file · Ctrl+Shift+J go to the agent that has needed you
+F3 drawn answers · Ctrl+O open file · Ctrl+S save file · Ctrl+Shift+J go to the agent that has needed you
 longest, in any workspace (again for the next one)

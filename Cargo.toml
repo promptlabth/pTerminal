@@ -15,9 +15,10 @@ default-run = "pterminal"
 #
 # Layout (A6): `crates/pterminal-core` is the egui-free logic,
 # `crates/pterminal-term` the embedded terminal (vendored egui_term +
-# `TabTerm`), and this package the egui/eframe app on top of both.
+# `TabTerm`), `crates/pterminal-preview` draws diagrams, math, markdown and
+# images, and this package the egui/eframe app on top of both.
 [workspace]
-members = ["crates/pterminal-core", "crates/pterminal-term", "crates/alacritty_terminal"]
+members = ["crates/pterminal-core", "crates/pterminal-preview", "crates/pterminal-term", "crates/alacritty_terminal"]
 
 # Every third-party version is pinned exactly once, here; the member crates
 # say `.workspace = true`. egui is pinned to 0.31.x because
@@ -43,10 +44,12 @@ tempfile = "3.27.0"
 getrandom = "0.3.4"
 sha2 = "0.10"
 pterminal-core = { path = "crates/pterminal-core" }
+pterminal-preview = { path = "crates/pterminal-preview" }
 pterminal-term = { path = "crates/pterminal-term" }
 
 [dependencies]
 pterminal-core.workspace = true
+pterminal-preview.workspace = true
 pterminal-term.workspace = true
 anyhow.workspace = true
 dirs.workspace = true

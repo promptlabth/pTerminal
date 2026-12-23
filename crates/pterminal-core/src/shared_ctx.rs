@@ -62,6 +62,11 @@ pub fn write_agent_readme(repo: &Path) -> anyhow::Result<PathBuf> {
         `\"orchestrator\"`:\n\n\
         `{{\"to\":\"orchestrator\",\"from\":\"<your agent name>\",\"text\":\"...\"}}`\n\n\
         It is delivered into the orchestrator's own session, same as any other message.\n\n\
+        ## Showing the user a diagram\n\n\
+        The terminal shows your answers as plain text, but pTerminal can also draw them (F3): \
+        `mermaid` code blocks (flowcharts, sequence, state, ER, gantt, pie, xychart), `$$` TeX \
+        math, `diff` blocks and tables. Use one when a picture explains it better, and mention \
+        that F3 shows it. `.mmd`, `.svg`, `.md` and image files open drawn too.\n\n\
         ## Appending safely on Windows\n\n\
         Write the line as UTF-8 with NO byte-order mark, e.g.\n\n\
         `[IO.File]::AppendAllText($path, $line + \"`n\", [Text.UTF8Encoding]::new($false))`\n\n\

@@ -7,7 +7,9 @@
 use crate::app::PtApp;
 use crate::workspace::WsRt;
 use eframe::egui;
+use pterminal_preview::{FileKind, Preview};
 use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
 
 /// A single open plain-text file editor tab (Task 1). Lives in
 /// `WsRt::editors`; rendered by `PtApp::show_editor_ui` when it is the
@@ -26,6 +28,78 @@ pub struct EditorTab {
     /// CentralPanel's warning is truthful about whether a save would *create*
     /// the file or *overwrite* an existing one (finding 2).
     pub missing: bool,
+    /// The drawn view, while it is shown instead of the text.
+    drawn: Option<Preview>,
+    /// The file's time when `buffer` was read or saved.
+    modified: Option<SystemTime>,
+    checked: Instant,
+}
+
+/// How often the drawn view looks for a newer file.
+const RELOAD_EVERY: Duration = Duration::from_millis(500);
+
+impl EditorTab {
+    pub fn new(id: u64, path: PathBuf) -> Self {
+        let mut ed = Self {
+            id,
+            path,
+            buffer: String::new(),
+            dirty: false,
+            missing: false,
+            drawn: None,
+            modified: None,
+            checked: Instant::now(),
+        };
+        ed.read();
+        // Markdown is as often opened to be edited, so it starts as text.
+        ed.set_drawn(!matches!(ed.kind(), None | Some(FileKind::Markdown)));
+        ed
+    }
+
+    fn kind(&self) -> Option<FileKind> {
+        FileKind::of(&self.path)
+    }
+
+    /// A picture has no text: `buffer` stays empty and must never be saved.
+    fn is_image(&self) -> bool {
+        self.kind() == Some(FileKind::Image)
+    }
+
+    fn read(&mut self) {
+        self.modified = modified(&self.path);
+        if self.is_image() {
+            self.missing = !self.path.is_file();
+            return;
+        }
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => (self.buffer, self.missing) = (text, false),
+            Err(_) => self.missing = true,
+        }
+    }
+
+    fn set_drawn(&mut self, on: bool) {
+        self.drawn = self.kind().filter(|_| on).map(|kind| {
+            let mut preview = self.drawn.take().unwrap_or_default();
+            preview.set(kind.blocks(&self.path, &self.buffer));
+            preview
+        });
+    }
+
+    /// Follows a file an agent is rewriting. Never over unsaved edits.
+    fn reload_if_changed(&mut self) {
+        if self.dirty || self.checked.elapsed() < RELOAD_EVERY {
+            return;
+        }
+        self.checked = Instant::now();
+        if modified(&self.path) != self.modified {
+            self.read();
+            self.set_drawn(true);
+        }
+    }
+}
+
+fn modified(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Draft for the "discard unsaved changes" confirmation on closing a dirty
@@ -55,11 +129,7 @@ pub struct CloseEditorDraft {
 /// warning note (`editor_note`) then tells the truth about whether that save
 /// would create or overwrite, computed from `path.exists()` — see finding 2.
 pub fn open_editor(ws: &mut WsRt, id: u64, path: PathBuf) {
-    let (buffer, missing) = match std::fs::read_to_string(&path) {
-        Ok(s) => (s, false),
-        Err(_) => (String::new(), true),
-    };
-    ws.editors.push(EditorTab { id, path, buffer, dirty: false, missing });
+    ws.editors.push(EditorTab::new(id, path));
     ws.active_editor = Some(ws.editors.len() - 1);
 }
 
@@ -76,6 +146,9 @@ pub fn open_editor(ws: &mut WsRt, id: u64, path: PathBuf) {
 pub(crate) fn editor_note(ed: &EditorTab) -> Option<String> {
     if !ed.missing {
         return None;
+    }
+    if ed.is_image() {
+        return Some(format!("\u{26A0} file not found: {}", ed.path.display()));
     }
     if ed.path.exists() {
         Some(format!(
@@ -97,7 +170,11 @@ pub(crate) fn editor_note(ed: &EditorTab) -> Option<String> {
 /// other fallible action in this module) so a failed save doesn't lie about
 /// the buffer being safely on disk.
 pub fn save_editor(ed: &mut EditorTab) -> std::io::Result<()> {
+    if ed.is_image() {
+        return Ok(());
+    }
     std::fs::write(&ed.path, &ed.buffer)?;
+    ed.modified = modified(&ed.path);
     ed.dirty = false;
     ed.missing = false;
     Ok(())
@@ -227,18 +304,40 @@ impl PtApp {
         }
         let mut save_clicked = false;
         ui.horizontal(|ui| {
-            ui.label(ed.path.display().to_string());
+            let path = egui::Label::new(ed.path.display().to_string()).truncate();
+            if ed.is_image() {
+                ui.add(path);
+                return;
+            }
             if ui.button("Save").clicked() {
                 save_clicked = true;
             }
+            if ed.kind().is_some() {
+                let drawn = ed.drawn.is_some();
+                if ui.selectable_label(!drawn, "Edit").clicked() {
+                    ed.set_drawn(false);
+                }
+                if ui.selectable_label(drawn, "Preview").clicked() && !drawn {
+                    ed.set_drawn(true);
+                }
+            }
+            // Last, so that a long path cannot push the buttons out of view.
+            ui.add(path);
         });
+        if ed.drawn.is_some() {
+            ed.reload_if_changed();
+        }
         // Finding 4: wrap the editor in a vertical ScrollArea (mirrors the F2
         // panel's TextEdit) — an egui multiline `TextEdit` doesn't scroll
         // itself, so without this a file taller than the window has its lower
         // rows permanently off-screen and unreachable.
         let mut changed = false;
         let mut has_focus = false;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt((ed.id, ed.drawn.is_some())).show(ui, |ui| {
+            if let Some(preview) = &mut ed.drawn {
+                preview.ui(ui, &mut self.figures);
+                return;
+            }
             let resp = ui
                 .add_sized(ui.available_size(), egui::TextEdit::multiline(&mut ed.buffer).code_editor());
             changed = resp.changed();
@@ -363,13 +462,10 @@ mod tests {
     fn save_editor_writes_buffer_and_clears_dirty_and_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file_path = dir.path().join("out.txt");
-        let mut ed = EditorTab {
-            id: 1,
-            path: file_path.clone(),
-            buffer: "new content".to_string(),
-            dirty: true,
-            missing: true,
-        };
+        let mut ed = EditorTab::new(1, file_path.clone());
+        assert!(ed.missing);
+        ed.buffer = "new content".to_string();
+        ed.dirty = true;
 
         let result = save_editor(&mut ed);
 
@@ -401,6 +497,47 @@ mod tests {
         assert!(!ws.editors[0].missing);
     }
 
+    /// Ctrl+S on a picture used to be able to replace it with an empty text.
+    #[test]
+    fn saving_a_picture_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.PNG");
+        std::fs::write(&path, [0x89, b'P', 0xff]).expect("write fixture");
+        let mut ed = EditorTab::new(1, path.clone());
+        assert!(!ed.missing && ed.drawn.is_some());
+        save_editor(&mut ed).expect("save_editor");
+        assert_eq!(std::fs::read(&path).expect("read back"), [0x89, b'P', 0xff]);
+    }
+
+    #[test]
+    fn a_drawn_file_follows_the_disk_but_keeps_unsaved_edits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.mmd");
+        let write = |text: &str, secs| {
+            std::fs::write(&path, text).expect("write");
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        };
+        write("one", 1000);
+        let mut ed = EditorTab::new(1, path.clone());
+        let look = |ed: &mut EditorTab| {
+            ed.checked = Instant::now().checked_sub(RELOAD_EVERY).unwrap();
+            ed.reload_if_changed();
+        };
+        write("two", 2000);
+        look(&mut ed);
+        assert_eq!(ed.buffer, "two");
+        ed.buffer = "mine".into();
+        ed.dirty = true;
+        write("three", 3000);
+        look(&mut ed);
+        assert_eq!(ed.buffer, "mine");
+        std::fs::remove_file(&path).unwrap();
+        ed.dirty = false;
+        look(&mut ed);
+        assert!(ed.missing && ed.buffer == "mine", "a deleted file's text can still be saved back");
+    }
+
     /// `remove_editor` fixes up `active_editor` when the REMOVED editor was
     /// the active one: nothing left to point at (the CentralPanel's
     /// precedence rule falls through to the terminal/selected_child), so it
@@ -409,8 +546,8 @@ mod tests {
     fn remove_editor_clears_active_when_the_active_editor_is_removed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut ws = ws_with_name(dir.path().to_path_buf(), "test-ws");
-        ws.editors.push(EditorTab { id: 1, path: dir.path().join("a.txt"), buffer: String::new(), dirty: false, missing: true });
-        ws.editors.push(EditorTab { id: 2, path: dir.path().join("b.txt"), buffer: String::new(), dirty: false, missing: true });
+        ws.editors.push(EditorTab::new(1, dir.path().join("a.txt")));
+        ws.editors.push(EditorTab::new(2, dir.path().join("b.txt")));
         ws.active_editor = Some(1);
 
         remove_editor(&mut ws, 2);
@@ -428,8 +565,8 @@ mod tests {
     fn remove_editor_shifts_active_index_down_when_earlier_editor_removed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut ws = ws_with_name(dir.path().to_path_buf(), "test-ws");
-        ws.editors.push(EditorTab { id: 1, path: dir.path().join("a.txt"), buffer: String::new(), dirty: false, missing: true });
-        ws.editors.push(EditorTab { id: 2, path: dir.path().join("b.txt"), buffer: String::new(), dirty: false, missing: true });
+        ws.editors.push(EditorTab::new(1, dir.path().join("a.txt")));
+        ws.editors.push(EditorTab::new(2, dir.path().join("b.txt")));
         ws.active_editor = Some(1); // pointing at id 2
 
         remove_editor(&mut ws, 1); // remove id 1, the earlier one

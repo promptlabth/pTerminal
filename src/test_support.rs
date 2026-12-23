@@ -83,6 +83,8 @@ pub(crate) fn bare_app(base: PathBuf, workspaces: Vec<WsRt>, active_ws: usize) -
         pending_claim: None,
         pending_folder_pick: None,
         pending_file_pick: None,
+        answers: Default::default(),
+        figures: Default::default(),
         show_ctx_panel: false,
         ctx_panel_text: String::new(),
         ctx_panel_has_focus: false,

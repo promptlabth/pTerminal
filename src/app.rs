@@ -172,6 +172,10 @@ pub struct PtApp {
     /// pick is outstanding; used to ignore repeat triggers so two native
     /// dialogs can't open at once.
     pub pending_file_pick: Option<Receiver<Option<PathBuf>>>,
+    /// What the active agent answered, drawn (F3, `answers.rs`).
+    pub(crate) answers: crate::answers::AnswersPanel,
+    /// The pictures every preview shows, wherever it is.
+    pub(crate) figures: pterminal_preview::Figures,
     pub show_ctx_panel: bool,
     pub ctx_panel_text: String,
     /// Set from the F2 panel's `TextEdit` response (`response.has_focus()`)
@@ -444,6 +448,8 @@ impl PtApp {
             pending_claim: None,
             pending_folder_pick: None,
             pending_file_pick: None,
+            answers: Default::default(),
+            figures: Default::default(),
             show_ctx_panel: false,
             ctx_panel_text: String::new(),
             ctx_panel_has_focus: false,
@@ -544,6 +550,7 @@ impl PtApp {
             || self.closing.is_some()
             || self.closing_ws.is_some()
             || self.closing_editor.is_some()
+            || self.figures.is_zoomed()
     }
 
     pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -579,6 +586,9 @@ impl PtApp {
         });
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
             self.show_ctx_panel = !self.show_ctx_panel;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
+            self.answers.open = !self.answers.open;
         }
         // Task 1: Ctrl+O opens the file picker regardless of whether a
         // workspace has any terminal tabs — `open_file_dialog` itself is the
@@ -648,6 +658,13 @@ impl PtApp {
     }
 }
 
+/// Ctrl+C this frame is for text selected in a panel. Without this the
+/// terminal would take it too, and interrupt the agent.
+fn copies_from_a_label(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.events.contains(&egui::Event::Copy))
+        && egui::text_selection::LabelSelectionState::load(ctx).has_selection()
+}
+
 impl eframe::App for PtApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe/egui 0.31 is reactive by default: `update` only re-runs when
@@ -680,6 +697,8 @@ impl eframe::App for PtApp {
         self.shortcuts(ctx);
         self.remote_publish();
         self.remote_ui(ctx);
+        self.sync_answers();
+        self.figures.poll(ctx);
 
         // Guard mouse-driven draft stacking: a dialog (error / new-tab /
         // close tab / close workspace) already owns the decision in flight,
@@ -704,6 +723,7 @@ impl eframe::App for PtApp {
         // dialogs (Task 11) and F2 panel (Task 12) hook in here
         self.show_dialogs(ctx);
         self.show_ctx_panel_ui(ctx);
+        self.answers_ui(ctx);
 
         // FOCUS: `TabTerm::ui` used to hardcode `.set_focus(true)`, so an
         // open dialog's `TextEdit` (the new-tab prompt field, in
@@ -742,8 +762,11 @@ impl eframe::App for PtApp {
             && self.closing_editor.is_none()
             && self.error.is_none()
             && !self.ctx_panel_has_focus
-            && !self.editor_has_focus;
+            && !self.editor_has_focus
+            && !self.figures.is_zoomed()
+            && !copies_from_a_label(ctx);
         self.central_ui(ctx, focused);
+        self.figures.show_zoomed(ctx);
     }
 
     /// Task P5, shutdown guarantee #3 of 3 (see [`PtApp::persist`]'s docs):

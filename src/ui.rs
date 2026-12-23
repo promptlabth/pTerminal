@@ -514,6 +514,15 @@ impl PtApp {
                         open_file_clicked = true;
                     }
                 }
+                let answers = &mut self.answers;
+                let label = if answers.has_figure { "answer *" } else { "answer" };
+                if ui
+                    .selectable_label(answers.open, label)
+                    .on_hover_text("F3: this agent's last answer, with diagrams and math drawn (* = it has some)")
+                    .clicked()
+                {
+                    answers.open = !answers.open;
+                }
             });
             if open_file_clicked {
                 self.open_file_dialog();
@@ -597,7 +606,7 @@ impl PtApp {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("F2 context  Ctrl+T new tab");
+                    ui.label("F2 context  F3 answer  Ctrl+T new tab");
                     // Auto-update notice (see `crate::update`): present only
                     // when the startup check found a newer release. One click
                     // downloads the installer; `drain_events` runs it and
