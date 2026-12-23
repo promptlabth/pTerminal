@@ -433,6 +433,25 @@ mod tests {
         assert!(!k.tasks(), "worker_procs counts processes, not threads");
     }
 
+    /// The end-to-end tests below each run a real sampler thread. With every
+    /// core busy, two at once in one test process slowed each other far more
+    /// than the load alone did: one stalled past 60s, while either alone
+    /// delivered its first snapshot in about 11s. The app only ever runs one
+    /// sampler, so these tests take turns.
+    static REAL_SAMPLER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_real_sampler() -> std::sync::MutexGuard<'static, ()> {
+        REAL_SAMPLER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Parks a test's sampler when the test ends. Its thread only notices the
+    /// dropped receiver at its next send, so without this it would run one
+    /// more sweep while the next test's sampler is working. A longer interval
+    /// is picked up when the current wait times out and is never reached.
+    fn park(ctl: &SamplerControl) {
+        ctl.set_interval(Duration::from_secs(24 * 3600));
+    }
+
     /// End-to-end proof that the trimmed refresh still populates every field
     /// each consumer reads. Narrowing a `ProcessRefreshKind` fails silently —
     /// a wrong flag yields `cpu: 0.0` / `mem: 0` / `name: ""` rather than an
@@ -445,15 +464,20 @@ mod tests {
     /// CPU is checked across successive snapshots rather than the first: the
     /// first snapshot lands right at sysinfo's 200ms `MINIMUM_CPU_UPDATE_INTERVAL`
     /// boundary, so its usage figures may still be the warm-up baseline of 0.
+    ///
+    /// The time limits only catch a sampler that has hung, so they are
+    /// generous: on a machine busy with the whole workspace's tests, the first
+    /// sweep (a cold `System` reading every process) took over 10s.
     #[test]
     fn sampler_produces_snapshots() {
-        let rx = spawn_sampler(SamplerControl::new(SAMPLE_FAST));
+        let _turn = one_real_sampler();
+        let ctl = SamplerControl::new(SAMPLE_FAST);
+        let rx = spawn_sampler(Arc::clone(&ctl));
         let me = std::process::id();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut saw_cpu = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
             let (snap, machine) =
-                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(60)).expect("no snapshot within 60s");
             assert!(machine.mem_total > 0);
             assert!(machine.mem_used > 0);
 
@@ -472,12 +496,14 @@ mod tests {
             // cpu: `rollup`'s first component. Machine-wide, not our own — a
             // sleeping test process can legitimately report 0.0%.
             if snap.iter().map(|s| s.cpu).sum::<f32>() > 0.0 {
-                saw_cpu = true;
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "timed out waiting for CPU data");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ProcSample::cpu stayed zero for every process on the machine"
+            );
         }
-        assert!(saw_cpu, "ProcSample::cpu is zero for every process on the machine");
+        park(&ctl);
     }
     // --- wave 2: sampler cadence control -------------------------------------
 
@@ -561,23 +587,34 @@ mod tests {
         assert!(waited >= SAMPLE_MIN_GAP && waited < Duration::from_secs(3), "{waited:?}");
     }
 
-    /// End to end through the real thread: at `SAMPLE_SLOW` the second
+    /// End to end through the real thread: under a long interval the second
     /// snapshot does not arrive on the old 2s schedule; retuning to
-    /// `SAMPLE_FAST` brings the next one within the fast interval. (The
-    /// first snapshot always arrives right after the 200ms warm-up.)
+    /// `SAMPLE_FAST` ends the long wait early. (The first snapshot always
+    /// arrives right after the 200ms warm-up.)
+    ///
+    /// The long interval is 60s rather than `SAMPLE_SLOW` so "ended early"
+    /// and "waited it out" are far apart. With 10s the retuned snapshot had
+    /// only 3s to arrive, and a sweep of every process on a machine busy
+    /// running the whole workspace's tests could take longer than that. For
+    /// the same reason the first snapshot, which follows a cold sweep, gets
+    /// 60s rather than 10s.
     #[test]
     fn sampler_thread_follows_control() {
-        let ctl = SamplerControl::new(SAMPLE_SLOW);
+        let _turn = one_real_sampler();
+        let long = Duration::from_secs(60);
+        let ctl = SamplerControl::new(long);
         let rx = spawn_sampler(Arc::clone(&ctl));
-        rx.recv_timeout(Duration::from_secs(10)).expect("first snapshot after warm-up");
+        rx.recv_timeout(Duration::from_secs(60)).expect("first snapshot after warm-up");
         assert!(
             rx.recv_timeout(Duration::from_secs(4)).is_err(),
-            "a second snapshot arrived within 4s while the interval was {SAMPLE_SLOW:?}"
+            "a second snapshot arrived within 4s while the interval was {long:?}"
         );
-        // ~4s into a 10s wait; retuning to 2s makes it overdue immediately.
+        // ~4s into a 60s wait; retuning to 2s makes it overdue immediately,
+        // so the next snapshot waits only for one sweep, not for the 60s mark.
         ctl.set_interval(SAMPLE_FAST);
-        rx.recv_timeout(Duration::from_secs(3))
-            .expect("retuning to SAMPLE_FAST did not produce a prompt snapshot");
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("retuning to SAMPLE_FAST did not end the 60s wait early");
+        park(&ctl);
     }
 
     /// Cost measurement for the cadence backoff, run one interval per
