@@ -13,7 +13,7 @@ Build: `cargo build --release`, run `target\release\pterminal.exe`.
 - [ ] Exit banner + Restart works for shell and agent tabs; Restart on an agent tab that has a session id continues the same conversation (`claude --resume <id>` / `codex resume <id>` visible on the child command line), not a fresh one
 - [ ] PERF: open 20 shell tabs → Task Manager: pterminal idle CPU ≈ 0%, RAM < 200MB
 - [ ] PERF: run `dir /s C:\Windows` in a BACKGROUND tab → active tab stays smooth (~60fps)
-- [ ] Corrupt %APPDATA%\pterminal\state.json by hand → app starts fresh, shows message, .bak exists
+- [ ] Corrupt %APPDATA%\pterminal\state.json by hand → app opens the state of its last launch (state.json.prev), shows message, .bak exists
 - [ ] Dark theme: app renders dark on first launch (sidebar, tab strip, status bar, central panel) — no light-theme flash
 - [ ] Restart-resume round trip: open a few shell/agent tabs, close pTerminal, relaunch → same workspaces/tabs reappear in order, resumed agent tab continues its prior conversation (`claude --resume <id>`, verifiable via conversation continuity or the child process command line)
 - [ ] Missing-dir banner: hand-edit a saved tab's `cwd` in state.json to a path that no longer exists, relaunch → amber "saved directory missing" banner with [Respawn in main checkout] / [Close], nothing destructive happens automatically
