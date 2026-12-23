@@ -95,6 +95,8 @@ and [notification documentation](https://learn.chatgpt.com/docs/config-file/conf
   no longer pulls scrollback into view, which desynchronised ConPTY's cursor and left
   duplicated rows. Built from source without those two files, it uses the inbox ConPTY.
 - **Resource monitor**: per-tab CPU/RAM on hover, per-workspace in the sidebar, totals in the status bar.
+- **Crash log**: an internal error is written to `crash.log` next to `state.json`
+  (`%APPDATA%\pterminal`), and the next launch says so once. Nothing is uploaded.
 - **Dark theme**: pTerminal always runs dark (`ThemePreference::Dark`, pinned at startup so it
   doesn't drift to the OS light theme on the first real frame). There is no light mode and no
   toggle — the status marker colors above are tuned against a dark background only.

@@ -28,6 +28,8 @@ use pterminal_core::{
 };
 
 fn main() -> eframe::Result<()> {
+    pterminal_core::crash::install(state::default_base(), app::APP_VERSION);
+
     // Shed the launching Claude session's identity BEFORE anything else (still
     // single-threaded, nothing has read the environment yet): pTerminal is not
     // a Claude session, and if a tab it spawns inherited CLAUDE_CODE_* /

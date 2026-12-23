@@ -524,6 +524,12 @@ impl PtApp {
             app.deliver_messages(ws_idx);
         }
 
+        // Last and only into an empty slot: an error of this launch matters
+        // more, and the notice then waits for the next one.
+        if app.error.is_none() {
+            app.error = pterminal_core::crash::notice(&app.base);
+        }
+
         app
     }
 
