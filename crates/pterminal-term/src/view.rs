@@ -1288,6 +1288,9 @@ pub struct TerminalViewState {
     scroll_pixels: f32,
     /// The part of a line the wheel has turned but not yet scrolled.
     wheel_carry: f32,
+    /// Text an input method is still composing, shown at the cursor and not
+    /// yet sent.
+    preedit: String,
     current_mouse_position_on_grid: TerminalGridPoint,
 }
 
@@ -1498,6 +1501,7 @@ impl<'a> TerminalView<'a> {
         // so typing silently stopped whenever the mouse left the terminal rect.
         // Keyboard input now follows focus; mouse input still needs the pointer.
         if !layout.has_focus() {
+            state.preedit.clear();
             return self;
         }
 
@@ -1533,6 +1537,7 @@ impl<'a> TerminalView<'a> {
                             | egui::Event::Key { .. }
                             | egui::Event::Copy
                             | egui::Event::Cut
+                            | egui::Event::Ime(_)
                             | egui::Event::Paste(_)
                             | egui::Event::MouseWheel { .. }
                             | egui::Event::PointerButton { .. }
@@ -1555,6 +1560,22 @@ impl<'a> TerminalView<'a> {
         // the layout's text for the same press must not follow it.
         let mut alt_key_sent = false;
         for event in events {
+            if let egui::Event::Ime(ime) = event {
+                state.preedit = match ime {
+                    egui::ImeEvent::Preedit(text) => text,
+                    egui::ImeEvent::Commit(text) => {
+                        self.backend.process_command(BackendCommand::Write(text.into_bytes()));
+                        String::new()
+                    },
+                    egui::ImeEvent::Enabled | egui::ImeEvent::Disabled => String::new(),
+                };
+                continue;
+            }
+            // While composing, keys steer the input method: its Enter must not
+            // also submit the line.
+            if !state.preedit.is_empty() && matches!(event, egui::Event::Key { .. } | egui::Event::Text(_)) {
+                continue;
+            }
             if let egui::Event::Key { key, pressed: true, modifiers, .. } = &event {
                 alt_key_sent = is_alt_only(modifiers) && alt_key_char(*key, modifiers.shift).is_some();
             }
@@ -1908,6 +1929,36 @@ impl<'a> TerminalView<'a> {
                     egui::Color32::from_gray(115),
                 ));
             }
+        }
+
+        // Tells the OS that this widget takes text, so input methods work here,
+        // and where to open their candidate window.
+        let cursor_line = content.cursor_point.line.0 + content.display_offset as i32;
+        let cursor_cell = Rect::from_min_size(
+            layout_min
+                + Vec2::new(
+                    cell_width * content.cursor_point.column.0 as f32,
+                    cell_height * cursor_line as f32,
+                ),
+            Vec2::new(cell_width, cell_height),
+        );
+        if layout.has_focus() {
+            layout.ctx.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput { rect: cursor_cell, cursor_rect: cursor_cell });
+            });
+        }
+        if !state.preedit.is_empty() {
+            let fg = self.theme.get_color(Color::Named(NamedColor::Foreground));
+            let galley = fonts.layout_no_wrap(state.preedit.clone(), self.font.font_type(), fg);
+            let size = Vec2::new(galley.size().x, cell_height);
+            let x = cursor_cell.min.x.min(layout_max.x - size.x).max(layout_min.x);
+            let rect = Rect::from_min_size(Pos2::new(x, cursor_cell.min.y), size);
+            shapes.push(Shape::Rect(RectShape::filled(rect, CornerRadius::ZERO, global_bg)));
+            shapes.push(Shape::galley(rect.min, galley, fg));
+            shapes.push(Shape::line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                Stroke::new(1.0, fg),
+            ));
         }
 
         // pTerminal delta (scrollbar): slim right-edge scrollback indicator,
@@ -2877,6 +2928,25 @@ mod input_bytes_tests {
             rig.sent_by(Modifiers::NONE, vec![egui::Event::Paste("a\nb".into())]),
             "\x1b[200~a\nb\x1b[201~"
         );
+    }
+
+    #[test]
+    fn an_input_method_sends_only_what_it_commits() {
+        use egui::ImeEvent::{Commit, Preedit};
+        let mut rig = Rig::new(965);
+        let none = Modifiers::NONE;
+        let ime = |e| vec![egui::Event::Ime(e)];
+
+        let shown = rig.frame(none, ime(Preedit("にほ".into())));
+        assert!(shown.platform_output.ime.is_some(), "the OS must know this widget takes text");
+        let drawn = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "にほ"))
+        };
+        assert!(drawn(&shown), "the composition must be visible");
+        assert_eq!(rig.sent_by(none, vec![press(Key::Enter, none)]), "");
+        assert_eq!(rig.sent_by(none, ime(Commit("日本".into()))), "日本");
+        assert!(!drawn(&rig.frame(none, vec![])));
+        assert_eq!(rig.sent_by(none, vec![press(Key::Enter, none)]), "\r");
     }
 
     #[test]
