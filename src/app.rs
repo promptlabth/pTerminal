@@ -351,6 +351,8 @@ pub struct PtApp {
     /// chrome budget, spent re-answering a question whose answer changes
     /// every ~2 s.
     pub own_mem: u64,
+    /// The last value given to `platform::keep_awake`.
+    pub keep_awake: bool,
 }
 
 impl PtApp {
@@ -471,6 +473,7 @@ impl PtApp {
             persist_writes: 0,
             housekeeping_last: None,
             own_mem: 0,
+            keep_awake: false,
         };
         // Don't let a watcher-skip notice clobber a state-corruption error
         // (set above via `corrupt_msg`) — that one is the more actionable /

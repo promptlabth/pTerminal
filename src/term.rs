@@ -785,6 +785,11 @@ pub fn status_after_enter(status: AgentStatus, provider: crate::provider::AgentP
     }
 }
 
+/// Whether a tab in this state is a reason not to let the machine sleep.
+pub fn keeps_awake(kind: TabKind, status: AgentStatus) -> bool {
+    kind == TabKind::Agent && status == AgentStatus::Working
+}
+
 /// Decides the `(status, last_activity)` pair to store back onto a tab,
 /// given its PRIOR `(status, last_activity)` and a freshly parsed `status`
 /// (Task 2: richer live status). Called from `PtApp::drain_events` right
@@ -1162,6 +1167,16 @@ mod tests {
     /// `last_activity` untouched — this is what keeps status.md's `last
     /// active HH:MM:SS` (and therefore the whole file) byte-identical while
     /// an agent's status hasn't actually changed.
+    #[test]
+    fn only_a_working_agent_keeps_the_machine_awake() {
+        use AgentStatus::*;
+        assert!(keeps_awake(TabKind::Agent, Working));
+        assert!(!keeps_awake(TabKind::Shell, Working));
+        for status in [NeedsYou, Idle, Exited, Unknown] {
+            assert!(!keeps_awake(TabKind::Agent, status), "{status:?}");
+        }
+    }
+
     #[test]
     fn next_status_and_activity_unchanged_status_keeps_prior_last_activity() {
         let now = T0 + Duration::from_secs(999);

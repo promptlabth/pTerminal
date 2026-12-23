@@ -95,6 +95,8 @@ and [notification documentation](https://learn.chatgpt.com/docs/config-file/conf
   no longer pulls scrollback into view, which desynchronised ConPTY's cursor and left
   duplicated rows. Built from source without those two files, it uses the inbox ConPTY.
 - **Resource monitor**: per-tab CPU/RAM on hover, per-workspace in the sidebar, totals in the status bar.
+- **Keep awake** (Windows): the machine does not go to sleep by itself while an agent is
+  working. The display may still turn off, and a laptop lid still sleeps it.
 - **One window per state directory**: starting pTerminal again brings the open window to
   the front. Set `PTERMINAL_STATE_DIR` to an absolute path to run a separate copy.
 - **Crash log**: an internal error is written to `crash.log` next to `state.json`

@@ -102,6 +102,11 @@ impl PtApp {
         // 4. every tab of every workspace: poll, exit, visibility, rollup,
         //    then the sampler cadence derived from what that loop saw.
         self.poll_all_tabs(snap_updated);
+        let awake = self.workspaces.iter().flat_map(|w| &w.tabs).any(|t| term::keeps_awake(t.kind, t.status));
+        if awake != self.keep_awake {
+            self.keep_awake = awake;
+            pterminal_core::platform::keep_awake(awake);
+        }
         // FINAL-REVIEW FINDING 1: flush deferred submit Enters for messages
         // whose text was typed into a tab's PTY `SUBMIT_DELAY` ago (see
         // `pending_submit`'s docs for why the `\r` cannot ride along with the
@@ -775,6 +780,24 @@ mod tests {
         std::fs::write(dir.path().join("commands/focus.request"), "").unwrap();
         assert!(focused());
         assert!(!focused(), "once per request");
+    }
+
+    #[test]
+    fn the_machine_stays_awake_until_the_last_agent_stops_working() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app =
+            watched_app(&ctx, dir.path(), &[(90_820, AgentStatus::Working), (90_821, AgentStatus::Working)]);
+        app.drain_events(&ctx);
+        assert!(app.keep_awake);
+        feed_events(&mut app, &ctx, dir.path(), 90_820, "Stop\n");
+        assert!(app.keep_awake, "the other one still works");
+        feed_events(&mut app, &ctx, dir.path(), 90_821, "Notification\n");
+        assert!(!app.keep_awake);
+
+        for tab in &mut app.workspaces[0].tabs {
+            exit_and_drain(&mut tab.term);
+        }
     }
 
     // --- wave 2: sampler cadence policy --------------------------------------

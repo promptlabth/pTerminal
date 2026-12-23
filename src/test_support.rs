@@ -110,6 +110,7 @@ pub(crate) fn bare_app(base: PathBuf, workspaces: Vec<WsRt>, active_ws: usize) -
         persist_writes: 0,
         housekeeping_last: None,
         own_mem: 0,
+        keep_awake: false,
     }
 }
 
