@@ -74,6 +74,14 @@ impl PtApp {
         }
     }
 
+    /// Brings the window to the front when a second launch asked for it.
+    pub(crate) fn come_forward_if_asked(&self, ctx: &egui::Context) {
+        if commands::take_focus_request(&self.base) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
     /// Handles one parsed `pterminal resume --id <sid> --dir <path>`
     /// command (Task 2): finds the workspace whose `repo_path` matches
     /// `cmd.dir` (see [`paths_match`]), creating one if none exists yet —

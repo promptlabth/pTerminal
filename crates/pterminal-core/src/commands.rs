@@ -5,9 +5,11 @@
 //! just spawn a second GUI window pointed at the session: if pTerminal is
 //! already running we want the *existing* window to pick up the resumed tab.
 //! So the CLI writes a small "command file" describing the request and either
-//! (a) finds a running `pterminal(.exe)` process and lets it notice the file
-//! on its own (Task 2's startup/poll drain), or (b) falls through to a normal
-//! GUI launch, which will drain the file itself once it starts.
+//! (a) finds that another process holds the instance lock ([`claim`]) and
+//! lets it notice the file on its own (Task 2's startup/poll drain), or (b)
+//! falls through to a normal GUI launch, which will drain the file itself
+//! once it starts. A plain second launch does the same with a request to come
+//! to the front ([`take_focus_request`]).
 //!
 //! Command files live in `commands_dir()` (`<state base>/commands/`) as
 //! `resume-<millis>-<pid>.json`, one per invocation — plain enough that a
@@ -213,10 +215,79 @@ fn read_and_delete_commands_in(dir: &Path) -> (Vec<ResumeCmd>, usize) {
     (cmds, malformed)
 }
 
+/// Who owns the state directory, as far as [`claim`] could tell.
+#[derive(Debug)]
+pub enum Claim {
+    /// This process. Keep the file until exit: closing it, or dying, is what
+    /// releases the lock.
+    Ours(std::fs::File),
+    /// Another process, which has the request now.
+    HandedOver,
+    /// The file system has no locks, or the directory is not writable.
+    Unknown,
+}
+
+/// How long [`claim`] waits: a relaunch by the updater can overlap with the
+/// old process still closing its tabs.
+pub const CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Takes the lock that makes this the only window on `base`. While another
+/// process holds it, `request` (a command file; a request to come to the
+/// front when `None`) waits there for that process to take. An owner that is
+/// closing takes nothing and frees the lock instead, so both are watched.
+pub fn claim(base: &Path, request: Option<PathBuf>, wait: std::time::Duration) -> Claim {
+    let deadline = std::time::Instant::now() + wait;
+    let mut request = request;
+    loop {
+        match try_instance_lock(base) {
+            Ok(file) => return Claim::Ours(file),
+            Err(std::fs::TryLockError::Error(_)) => return Claim::Unknown,
+            Err(std::fs::TryLockError::WouldBlock) => {}
+        }
+        if request.is_none() {
+            request = write_focus_request(base).ok();
+        }
+        let taken = request.as_ref().is_some_and(|r| !r.exists());
+        if taken || std::time::Instant::now() >= deadline {
+            return Claim::HandedOver;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn try_instance_lock(base: &Path) -> Result<std::fs::File, std::fs::TryLockError> {
+    let open = || {
+        std::fs::create_dir_all(base)?;
+        std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(base.join("instance.lock"))
+    };
+    // Not append: Windows refuses to lock a handle without write access.
+    let file = open().map_err(std::fs::TryLockError::Error)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+/// Not `.json`: that is what [`read_and_delete_commands`] picks up.
+fn focus_request_file(base: &Path) -> PathBuf {
+    commands_dir_in(base).join("focus.request")
+}
+
+fn write_focus_request(base: &Path) -> std::io::Result<PathBuf> {
+    let path = focus_request_file(base);
+    std::fs::create_dir_all(commands_dir_in(base))?;
+    std::fs::write(&path, "")?;
+    Ok(path)
+}
+
+/// Whether a second launch has asked this window to come to the front since
+/// the last call.
+pub fn take_focus_request(base: &Path) -> bool {
+    std::fs::remove_file(focus_request_file(base)).is_ok()
+}
+
 /// True if another `pterminal(.exe)` process (any pid other than our own) is
-/// currently running. Used by the CLI branch to decide whether to hand the
-/// resume request off to a running instance (and exit) or fall through to
-/// launching the GUI itself. Follows resources.rs's sysinfo usage pattern.
+/// currently running. Used by the CLI branch, when [`claim`] cannot tell, to
+/// decide whether to hand the resume request off to a running instance (and
+/// exit) or fall through to launching the GUI itself. Follows resources.rs's sysinfo usage pattern.
 pub fn another_instance_running() -> bool {
     let mut sys = sysinfo::System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -249,6 +320,61 @@ mod tests {
         assert!(parse_args(&invalid).unwrap().is_err());
     }
     use std::path::{Path, PathBuf};
+
+    // ---- claim ----
+
+    #[test]
+    fn a_second_instance_hands_its_request_to_the_first() {
+        let base = tempfile::tempdir().unwrap();
+        let long = std::time::Duration::from_secs(20);
+        let Claim::Ours(first) = claim(base.path(), None, long) else { panic!("must be free") };
+        assert!(!take_focus_request(base.path()), "nobody asked yet");
+
+        // The first window takes the request when its watcher reports it.
+        let dir = base.path().to_path_buf();
+        let window = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + long;
+            while !take_focus_request(&dir) {
+                assert!(std::time::Instant::now() < deadline, "no request arrived");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        assert!(matches!(claim(base.path(), None, long), Claim::HandedOver));
+        window.join().unwrap();
+
+        // It hangs: give up, but leave the resume command for it.
+        let cmd = ResumeCmd {
+            provider: Default::default(),
+            session_id: "abc-123".into(),
+            dir: base.path().into(),
+            workspace: None,
+        };
+        let file = write_command_in(&cmd, &commands_dir_in(base.path())).unwrap();
+        let short = std::time::Duration::from_millis(100);
+        assert!(matches!(claim(base.path(), Some(file.clone()), short), Claim::HandedOver));
+        assert!(file.exists());
+        assert!(!take_focus_request(base.path()), "a resume command is the whole request");
+        drop(first);
+    }
+
+    #[test]
+    fn a_relaunch_waits_for_the_old_process_to_let_go() {
+        let base = tempfile::tempdir().unwrap();
+        let Claim::Ours(old) = claim(base.path(), None, CLAIM_WAIT) else { panic!("must be free") };
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(old);
+        });
+        assert!(matches!(claim(base.path(), None, std::time::Duration::from_secs(20)), Claim::Ours(_)));
+        closing.join().unwrap();
+    }
+
+    #[test]
+    fn no_lock_support_does_not_stop_the_launch() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("instance.lock")).unwrap();
+        assert!(matches!(claim(base.path(), None, CLAIM_WAIT), Claim::Unknown));
+    }
 
     // ---- parse_args ----
 

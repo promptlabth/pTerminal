@@ -44,26 +44,39 @@ fn main() -> eframe::Result<()> {
     if argv.get(1).map(String::as_str) == Some("remote") {
         std::process::exit(pterminal_core::remote::cli(&argv[2..]));
     }
-    match commands::parse_args(&argv) {
+    let resume = match commands::parse_args(&argv) {
         Some(Err(usage)) => {
             eprintln!("{usage}");
             std::process::exit(2);
         }
         Some(Ok(cmd)) => {
-            let session_id = cmd.session_id.clone();
-            if let Err(e) = commands::write_command(&cmd) {
-                eprintln!("failed to write resume command: {e}");
-                std::process::exit(2);
+            match commands::write_command(&cmd) {
+                Ok(file) => Some((cmd.session_id, file)),
+                Err(e) => {
+                    eprintln!("failed to write resume command: {e}");
+                    std::process::exit(2);
+                }
             }
-            if commands::another_instance_running() {
-                println!("sent to running pTerminal (session {session_id})");
-                std::process::exit(0);
-            }
-            // No running instance: fall through and launch the GUI normally.
-            // Task 2's startup drain picks up the command file we just wrote.
         }
-        None => {} // no subcommand: normal GUI launch
+        None => None, // no subcommand: normal GUI launch
+    };
+    // Two windows on one state directory would resume the same sessions and
+    // overwrite each other's state.json.
+    let request = resume.as_ref().map(|(_, file)| file.clone());
+    let claim = commands::claim(&state::default_base(), request, commands::CLAIM_WAIT);
+    let other_has_it = match &claim {
+        commands::Claim::Ours(_) => false,
+        commands::Claim::HandedOver => true,
+        commands::Claim::Unknown => resume.is_some() && commands::another_instance_running(),
+    };
+    if other_has_it {
+        if let Some((session_id, _)) = resume {
+            println!("sent to running pTerminal (session {session_id})");
+        }
+        std::process::exit(0);
     }
+    // No running instance: launch the GUI normally, holding `claim` until
+    // `main` returns. Task 2's startup drain picks up the command file.
 
     // Window/taskbar icon at runtime. Raw 32x32 RGBA generated alongside
     // assets/icon.ico (see assets/) and embedded — no image decoder needed.

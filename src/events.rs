@@ -474,7 +474,10 @@ impl PtApp {
         // messages.jsonl branch already ran in above — nothing here depends
         // on that ordering, it's just "handle every kind of watcher event
         // exactly once per frame" grouped together.
-        if commands_ready {
+        // A closing window leaves commands for the process that waits to
+        // replace it (`commands::claim`).
+        if commands_ready && !ctx.input(|i| i.viewport().close_requested()) {
+            self.come_forward_if_asked(ctx);
             self.drain_resume_commands(ctx);
         }
     }
@@ -756,6 +759,22 @@ mod tests {
         assert_eq!(requests(true, "Notification\n"), 0, "the user is already here");
 
         exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+    }
+
+    #[test]
+    fn a_second_launch_brings_this_window_to_the_front() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_tabs(dir.path().to_path_buf(), dir.path().to_path_buf(), vec![]);
+        let focused = || {
+            let out = ctx.run(Default::default(), |ctx| app.come_forward_if_asked(ctx));
+            out.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::Focus))
+        };
+        assert!(!focused());
+        std::fs::create_dir_all(dir.path().join("commands")).unwrap();
+        std::fs::write(dir.path().join("commands/focus.request"), "").unwrap();
+        assert!(focused());
+        assert!(!focused(), "once per request");
     }
 
     // --- wave 2: sampler cadence policy --------------------------------------
