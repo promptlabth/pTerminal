@@ -283,17 +283,12 @@ pub struct PtApp {
     /// the queue is non-empty so the flush isn't hostage to the 500 ms
     /// heartbeat.
     ///
-    /// **Accepted limitation (documented, not fixed here):** when one batch
-    /// delivers two messages to the SAME tab, both texts are typed before
-    /// either `\r` is flushed, so the agent receives them concatenated on one
-    /// line followed by a stray empty Enter. That is strictly better than the
-    /// old behavior for the same input (a single burst containing both texts
-    /// and both newlines, which the paste heuristic swallowed whole), and a
-    /// multi-message batch requires two messages to land between two watcher
-    /// events — rare in practice, since each `messages.jsonl` append fires its
-    /// own event. Fixing it properly means deferring the message *text* too,
-    /// i.e. a per-tab delivery FIFO; deliberately out of scope for this fix.
+    /// An entry past its due time is waiting: its tab needs an answer from the
+    /// user, or the user is typing in it (see `delivery.rs`).
     pub pending_submit: Vec<(u64, std::time::Instant)>,
+    /// Accepted messages in delivery order, each kept until its Enter is
+    /// sent. Per tab, one is typed at a time.
+    pub message_queue: Vec<state::QueuedMessage>,
     /// The once-per-launch update check ([`crate::update::spawn_update_check`],
     /// started in [`PtApp::new`]); `drain_events` polls it and clears it after
     /// the first answer (or a disconnect — the silent-failure case).
@@ -356,6 +351,8 @@ pub struct PtApp {
     /// chrome budget, spent re-answering a question whose answer changes
     /// every ~2 s.
     pub own_mem: u64,
+    /// The last value given to `platform::keep_awake`.
+    pub keep_awake: bool,
 }
 
 impl PtApp {
@@ -463,6 +460,7 @@ impl PtApp {
             partial_pending: HashSet::new(),
             selected_child: None,
             pending_submit: Vec::new(),
+            message_queue: st.queued_messages,
             // once per launch; every failure mode is a silent no-op
             // The updater downloads and runs the Windows installer; Linux builds
             // are installed from a tarball or `cargo install` and do not self-update.
@@ -475,6 +473,7 @@ impl PtApp {
             persist_writes: 0,
             housekeeping_last: None,
             own_mem: 0,
+            keep_awake: false,
         };
         // Don't let a watcher-skip notice clobber a state-corruption error
         // (set above via `corrupt_msg`) — that one is the more actionable /
@@ -528,6 +527,12 @@ impl PtApp {
             app.deliver_messages(ws_idx);
         }
 
+        // Last and only into an empty slot: an error of this launch matters
+        // more, and the notice then waits for the next one.
+        if app.error.is_none() {
+            app.error = pterminal_core::crash::notice(&app.base);
+        }
+
         app
     }
 
@@ -541,7 +546,7 @@ impl PtApp {
             || self.closing_editor.is_some()
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context) {
+    pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) {
         // A dialog (error / new-tab / close tab / close workspace) owns the
         // keyboard while it's open: without this guard, a repeated Ctrl+T
         // would silently replace a half-filled `new_tab` draft, and Ctrl+W
@@ -556,6 +561,12 @@ impl PtApp {
         // joins it too, for the same reason as `closing_ws`.
         if self.dialog_open() {
             return;
+        }
+        // First: `consume_key` ignores extra modifiers, so the plain Ctrl
+        // chords below would match some Ctrl+Shift ones. In a terminal
+        // Ctrl+Shift+J is the same byte as Ctrl+J, which still gets through.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::J)) {
+            self.jump_to_waiting_tab();
         }
         let (t, w, cycle, open_file, save_file) = ctx.input_mut(|i| {
             (

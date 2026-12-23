@@ -14,6 +14,25 @@ use crate::term::TabKind;
 use eframe::egui;
 use std::path::PathBuf;
 
+/// A sidebar row's text: `head`, then how many agents need the user (in the
+/// NeedsYou amber, absent when none), then `tail`.
+fn workspace_label(ui: &egui::Ui, head: &str, waiting: usize, tail: &str) -> egui::text::LayoutJob {
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |s: &str, color| {
+        job.append(s, 0.0, egui::TextFormat { font_id: font_id.clone(), color, ..Default::default() });
+    };
+    // PLACEHOLDER takes the widget's own color, so the rest of a selected or
+    // hovered row looks as before.
+    add(head, egui::Color32::PLACEHOLDER);
+    if waiting > 0 {
+        let (marker, amber) = PtApp::glyph(AgentStatus::NeedsYou);
+        add(&format!("  {marker} {waiting}"), amber);
+    }
+    add(tail, egui::Color32::PLACEHOLDER);
+    job
+}
+
 impl PtApp {
     /// The left "WORKSPACES" sidebar: one row per workspace (plus kept-
     /// worktree sub-rows and the "+ workspace" button). `dialog_open` is
@@ -36,6 +55,7 @@ impl PtApp {
             // needs a mutable borrow of this local, not of `self`.
             let mut close_ws_clicked: Option<CloseWsDraft> = None;
             for (i, ws) in self.workspaces.iter().enumerate() {
+                let waiting = ws.tabs.iter().filter(|t| t.status == AgentStatus::NeedsYou).count();
                 if ws.meta.is_orchestrator {
                     // Task 2 (editor-orchestrator): distinct rendering, and
                     // deliberately no `.context_menu` attached below — this
@@ -63,7 +83,8 @@ impl PtApp {
                     // first, so unlike ">"/"[wt]"/"[e]" there's no ASCII
                     // substitute needed — confirmed rendering correctly live
                     // afterward (`orch-1-fresh-launch-orchestrator-active.png`).
-                    let label = format!("{} Orchestrator", if i == self.active_ws { ">" } else { " " });
+                    let head = format!("{} Orchestrator", if i == self.active_ws { ">" } else { " " });
+                    let label = workspace_label(ui, &head, waiting, "");
                     let row_resp = ui.selectable_label(i == self.active_ws, label);
                     row_resp.context_menu(|ui| {
                         ui.label("Start a new orchestrator session with:");
@@ -84,17 +105,16 @@ impl PtApp {
                     .tabs
                     .iter()
                     .fold((0.0, 0), |(c, m), t| (c + t.cpu, m + t.mem));
-                let label = format!(
-                    "{} {}\n   {} agents  {:.1}G {:>3.0}%",
+                let head = format!(
+                    "{} {}",
                     // ">" not "▸": same font-coverage rule as `glyph` — the
                     // triangle rendered as a tofu box on Windows (seen live
                     // in the sidebar, screenshot `fr-1-glyphs.png`).
                     if i == self.active_ws { ">" } else { " " },
                     ws.meta.name,
-                    agent_count,
-                    mem as f64 / 1e9,
-                    cpu,
                 );
+                let stats = format!("\n   {} agents  {:.1}G {:>3.0}%", agent_count, mem as f64 / 1e9, cpu);
+                let label = workspace_label(ui, &head, waiting, &stats);
                 let row_resp = ui.selectable_label(i == self.active_ws, label);
                 if row_resp.clicked() {
                     clicked = Some(i);
@@ -274,6 +294,10 @@ impl PtApp {
                     };
                     fmt(marker, marker_color.unwrap_or(base));
                     fmt(&format!(" {}", tab.title), title_color.unwrap_or(base));
+                    let held = crate::delivery::held_count(&self.message_queue, &self.pending_submit, tab.id);
+                    if held > 0 {
+                        fmt(&format!(" [{held} held]"), base);
+                    }
                     // perf: hover text built lazily via `on_hover_ui` — the
                     // closure only runs the frame the tab is actually
                     // hovered, so the `format!` no longer allocates for
@@ -288,6 +312,10 @@ impl PtApp {
                                 if let Some(note) = tab.provider.hover_note() {
                                     ui.small(note);
                                 }
+                            }
+                            if held > 0 {
+                                let until = crate::delivery::hold_reason(tab).unwrap_or("the tab is ready");
+                                ui.label(format!("{held} message(s) held until {until}"));
                             }
                             ui.label(format!(
                                 "{}\ncpu {:.0}%  ram {:.0} MB",
@@ -582,7 +610,7 @@ impl PtApp {
                             .clicked()
                         {
                             self.update_download =
-                                Some(crate::update::spawn_download(info.installer_url.clone()));
+                                Some(crate::update::spawn_download(info.clone()));
                         }
                     }
                 });
@@ -731,16 +759,29 @@ impl PtApp {
                     // no continuation character involved).
                     let shift_enter: &[u8] = if is_shell { b"`\r" } else { b"\n" };
                     let term_focused = focused;
-                    // A provider that only reports turn completion (Codex)
-                    // never flips itself to Working, so Enter in its
-                    // terminal resets the stale status instead
-                    // (`status_on_enter`; Claude's hooks make it `None`).
-                    if let Some(status) = tab.provider.status_on_enter() {
-                        if term_focused && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            tab.status = status;
-                        }
+                    // While the agent waits for an answer, keys go to its
+                    // dialog: they neither add to nor send the user's draft.
+                    let answering = tab.status == AgentStatus::NeedsYou;
+                    let draft = tab.term.draft();
+                    let tab_id = tab.id;
+                    let enter = term_focused
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.is_none());
+                    if enter {
+                        let status = crate::term::status_after_enter(tab.status, tab.provider);
+                        (tab.status, tab.last_activity) = crate::term::next_status_and_activity(
+                            tab.status,
+                            tab.last_activity,
+                            status,
+                            std::time::SystemTime::now(),
+                        );
                     }
                     let open_req = tab.term.ui(ui, term_focused, history, shift_enter); // only the ACTIVE tab renders — spec perf requirement
+                    if answering {
+                        tab.term.set_draft(draft);
+                    }
+                    if enter {
+                        self.user_pressed_enter(tab_id, answering);
+                    }
                     // Ctrl+click on a file path in the terminal (see the
                     // backend's path-hover logic): open it in an editor tab
                     // in this workspace. The workspace is re-borrowed fresh —
@@ -767,7 +808,7 @@ impl PtApp {
                 }
             }
             ui.centered_and_justified(|ui| {
-                ui.label("Ctrl+T — new tab    Ctrl+Tab — cycle    F2 — shared context");
+                ui.label("Ctrl+T — new tab    Ctrl+Tab — cycle    Ctrl+Shift+J — next agent that needs you    F2 — shared context");
             });
         });
     }

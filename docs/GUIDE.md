@@ -95,6 +95,12 @@ and [notification documentation](https://learn.chatgpt.com/docs/config-file/conf
   no longer pulls scrollback into view, which desynchronised ConPTY's cursor and left
   duplicated rows. Built from source without those two files, it uses the inbox ConPTY.
 - **Resource monitor**: per-tab CPU/RAM on hover, per-workspace in the sidebar, totals in the status bar.
+- **Keep awake** (Windows): the machine does not go to sleep by itself while an agent is
+  working. The display may still turn off, and a laptop lid still sleeps it.
+- **One window per state directory**: starting pTerminal again brings the open window to
+  the front. Set `PTERMINAL_STATE_DIR` to an absolute path to run a separate copy.
+- **Crash log**: an internal error is written to `crash.log` next to `state.json`
+  (`%APPDATA%\pterminal`), and the next launch says so once. Nothing is uploaded.
 - **Dark theme**: pTerminal always runs dark (`ThemePreference::Dark`, pinned at startup so it
   doesn't drift to the OS light theme on the first real frame). There is no light mode and no
   toggle — the status marker colors above are tuned against a dark background only.
@@ -201,7 +207,10 @@ the target's own terminal — not a passive inbox the target has to poll.
   against that workspace's agent tab titles; on a match, the message is typed into the
   target's PTY as one line, `[message from <from>] <text>`, multi-line text flattened to a
   single line. A busy target just receives it queued for whenever it's next ready to read
-  input. An unknown or exited target, or a malformed line, is never silently dropped — it's
+  input. Messages wait, in order, while the target **needs you** (an Enter could approve a
+  permission dialog) or while you have **unsent text** in it; the tab shows `[N held]`.
+  Unsent text stops holding them two minutes after your last keystroke. Held messages
+  survive a restart; closing the tab drops them with a notice. An unknown or exited target, or a malformed line, is never silently dropped — it's
   surfaced once via the error banner instead.
 
 ## File editor
@@ -366,4 +375,5 @@ whatever the running program itself does with your input:
 
 ## Keys
 Ctrl+T new tab · Ctrl+W close · Ctrl+Tab cycle · Ctrl+1..9 jump · F2 shared context ·
-Ctrl+O open file · Ctrl+S save file
+Ctrl+O open file · Ctrl+S save file · Ctrl+Shift+J go to the agent that has needed you
+longest, in any workspace (again for the next one)

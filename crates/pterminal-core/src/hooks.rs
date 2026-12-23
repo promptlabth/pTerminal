@@ -9,11 +9,19 @@ pub fn events_file(tab_id: u64) -> PathBuf {
     events_dir().join(format!("tab-{tab_id}.events"))
 }
 
-fn status_from_event_name(name: &str) -> AgentStatus {
-    match name {
+fn status_from_event(record: &EventRecord) -> AgentStatus {
+    match record.event.as_str() {
         "UserPromptSubmit" => AgentStatus::Working,
-        "Notification" => AgentStatus::NeedsYou,
-        "Stop" | "SessionStart" => AgentStatus::Idle,
+        "Notification" => match record.notification_type.as_deref() {
+            Some("idle_prompt") => AgentStatus::Idle,
+            Some("quota_auto_resume_fired") => AgentStatus::Working,
+            // Information only: nothing waits for an answer.
+            Some("auth_success" | "elicitation_complete" | "elicitation_response" | "agent_completed") => {
+                AgentStatus::Unknown
+            }
+            _ => AgentStatus::NeedsYou,
+        },
+        "Stop" | "StopFailure" | "SessionStart" => AgentStatus::Idle,
         _ => AgentStatus::Unknown,
     }
 }
@@ -28,10 +36,13 @@ pub struct EventRecord {
     /// Path of the session's transcript JSONL (every hook payload carries
     /// `transcript_path`) — how the app reads live context-window usage.
     pub transcript_path: Option<String>,
+    /// What a `Notification` is about (`permission_prompt`, `idle_prompt`,
+    /// …). `None` for other events and in files older versions wrote.
+    pub notification_type: Option<String>,
 }
 
-const KNOWN_EVENTS: [&str; 6] = [
-    "SessionStart", "UserPromptSubmit", "Notification", "Stop", "SubagentStop", "PreToolUse",
+const KNOWN_EVENTS: [&str; 7] = [
+    "SessionStart", "UserPromptSubmit", "Notification", "Stop", "StopFailure", "SubagentStop", "PreToolUse",
 ];
 
 /// Pulls `"marker"` out of `text` and returns the quoted value that follows
@@ -78,6 +89,7 @@ pub fn parse_events(contents: &str) -> Vec<EventRecord> {
                 session_id: v.get("session_id").and_then(|s| s.as_str()).map(str::to_string),
                 tool_desc: v.get("tool_desc").and_then(|s| s.as_str()).map(str::to_string),
                 transcript_path: v.get("transcript_path").and_then(|s| s.as_str()).map(str::to_string),
+                notification_type: v.get("notification_type").and_then(|s| s.as_str()).map(str::to_string),
             });
             continue;
         }
@@ -94,6 +106,7 @@ pub fn parse_events(contents: &str) -> Vec<EventRecord> {
                 // `\"` or `\n` in it doesn't happen on real filesystems.
                 transcript_path: extract_marker(line, "\"transcript_path\":\"")
                     .map(|p| p.replace("\\\\", "\\")),
+                notification_type: extract_marker(line, "\"notification_type\":\""),
             });
             continue;
         }
@@ -104,6 +117,7 @@ pub fn parse_events(contents: &str) -> Vec<EventRecord> {
                 session_id: None,
                 tool_desc: None,
                 transcript_path: None,
+                notification_type: None,
             });
         }
     }
@@ -132,9 +146,10 @@ pub fn handoff_file(tab_id: u64) -> PathBuf {
 }
 
 /// Status from the last record whose event maps to one (`UserPromptSubmit`→
-/// `Working`, `Notification`→`NeedsYou`, `Stop`|`SessionStart`→`Idle`).
+/// `Working`, `Notification`→`NeedsYou` or by its type,
+/// `Stop`|`StopFailure`|`SessionStart`→`Idle`).
 /// Records for events with no status meaning (`PreToolUse`, `SubagentStop`,
-/// or anything else `status_from_event_name` doesn't recognize) are skipped
+/// or anything else `status_from_event` doesn't recognize) are skipped
 /// rather than resetting the result to `Unknown` — a subagent starting or
 /// finishing after the last real status event must not blank the glyph.
 ///
@@ -146,7 +161,7 @@ pub fn status_from_records(records: &[EventRecord]) -> AgentStatus {
     records
         .iter()
         .rev()
-        .map(|r| status_from_event_name(&r.event))
+        .map(|r| status_from_event(r))
         .find(|s| *s != AgentStatus::Unknown)
         .unwrap_or(AgentStatus::Unknown)
 }
@@ -301,7 +316,8 @@ pub fn tab_settings_file(tab_id: u64) -> PathBuf {
 
 /// The settings JSON for one tab — the hooks that report this tab's
 /// status/session/subagent activity back through its events file:
-/// `UserPromptSubmit`, `Notification`, `Stop`, `SubagentStop`, `SessionStart`
+/// `UserPromptSubmit`, `Notification`, `Stop`, `StopFailure` (runs instead of
+/// `Stop` when an API error ends the turn), `SubagentStop`, `SessionStart`
 /// (inject + event command), and `PreToolUse` (matcher `"Task"`, so it only
 /// fires for subagent-spawning tool calls). Pure so tests can pin the shape
 /// without a temp dir; [`write_tab_settings`] is the on-disk half.
@@ -313,6 +329,7 @@ pub fn hook_settings(setup: &HookSetup) -> serde_json::Value {
             "UserPromptSubmit": [hook_group(&[cmd("UserPromptSubmit")], None)],
             "Notification": [hook_group(&[cmd("Notification")], None)],
             "Stop": [hook_group(&[cmd("Stop")], None)],
+            "StopFailure": [hook_group(&[cmd("StopFailure")], None)],
             "SubagentStop": [hook_group(&[cmd("SubagentStop")], None)],
             "SessionStart": [hook_group(&[session_start_inject(setup), cmd("SessionStart")], None)],
             "PreToolUse": [hook_group(&[cmd("PreToolUse")], Some("Task"))],
@@ -512,6 +529,31 @@ mod tests {
         assert_eq!(status_from_events("Stop\n\n  \n"), AgentStatus::Idle); // trailing blanks ignored
     }
 
+    #[test]
+    fn notification_type_decides_whether_the_agent_needs_you() {
+        let after = |kind: &str| {
+            status_from_events(&format!(
+                "UserPromptSubmit\n{{\"pt\":1,\"event\":\"Notification\",\"notification_type\":\"{kind}\"}}\n"
+            ))
+        };
+        for kind in ["permission_prompt", "elicitation_dialog", "agent_needs_input", "some_future_type"] {
+            assert_eq!(after(kind), AgentStatus::NeedsYou, "{kind}");
+        }
+        assert_eq!(after("idle_prompt"), AgentStatus::Idle);
+        assert_eq!(after("auth_success"), AgentStatus::Working, "must not change the status");
+        // The raw payload format carries the type too.
+        let raw = "C:\\a>{\"hook_event_name\":\"Notification\",\"notification_type\":\"idle_prompt\"}\r\n";
+        assert_eq!(status_from_events(raw), AgentStatus::Idle);
+        // Files written before the type was forwarded.
+        assert_eq!(status_from_events("{\"pt\":1,\"event\":\"Notification\"}\n"), AgentStatus::NeedsYou);
+    }
+
+    #[test]
+    fn a_turn_that_dies_on_an_api_error_is_idle() {
+        assert_eq!(status_from_events("UserPromptSubmit\nStopFailure\n"), AgentStatus::Idle);
+        assert_eq!(status_from_events("UserPromptSubmit\n{\"pt\":1,\"event\":\"StopFailure\"}\n"), AgentStatus::Idle);
+    }
+
     /// FINDING (Task 13 acceptance run, live-repro'd against real `claude` v2.1.221 on
     /// Windows): the hook runner never actually executes our `echo EVENT>>file` command
     /// as configured — the events file instead fills up with interleaved cmd.exe startup
@@ -590,7 +632,7 @@ mod tests {
     fn hook_settings_route_every_event_to_the_tabs_events_file() {
         let v = hook_settings(&setup(42, "alpha", None));
         assert_eq!(v.as_object().unwrap().len(), 1, "only `hooks` at the root: {v}");
-        for key in ["UserPromptSubmit", "Notification", "Stop", "SubagentStop", "SessionStart"] {
+        for key in ["UserPromptSubmit", "Notification", "Stop", "StopFailure", "SubagentStop", "SessionStart"] {
             let groups = v["hooks"][key].as_array().unwrap();
             assert_eq!(groups.len(), 1, "{key}: {groups:?}");
             assert!(groups[0].get("matcher").is_none(), "{key} must not have a matcher");
@@ -931,16 +973,16 @@ mod tests {
     #[test]
     fn latest_session_id_finds_last_present() {
         let records = vec![
-            EventRecord { event: "SessionStart".into(), session_id: Some("first".into()), tool_desc: None, transcript_path: None },
-            EventRecord { event: "PreToolUse".into(), session_id: None, tool_desc: Some("desc".into()), transcript_path: None },
-            EventRecord { event: "Stop".into(), session_id: Some("last".into()), tool_desc: None, transcript_path: None },
+            EventRecord { event: "SessionStart".into(), session_id: Some("first".into()), tool_desc: None, transcript_path: None, notification_type: None },
+            EventRecord { event: "PreToolUse".into(), session_id: None, tool_desc: Some("desc".into()), transcript_path: None, notification_type: None },
+            EventRecord { event: "Stop".into(), session_id: Some("last".into()), tool_desc: None, transcript_path: None, notification_type: None },
         ];
         assert_eq!(latest_session_id(&records), Some("last"));
     }
 
     #[test]
     fn latest_session_id_none_when_absent() {
-        let records = vec![EventRecord { event: "Stop".into(), session_id: None, tool_desc: None, transcript_path: None }];
+        let records = vec![EventRecord { event: "Stop".into(), session_id: None, tool_desc: None, transcript_path: None, notification_type: None }];
         assert_eq!(latest_session_id(&records), None);
     }
 

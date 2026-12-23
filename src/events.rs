@@ -102,6 +102,11 @@ impl PtApp {
         // 4. every tab of every workspace: poll, exit, visibility, rollup,
         //    then the sampler cadence derived from what that loop saw.
         self.poll_all_tabs(snap_updated);
+        let awake = self.workspaces.iter().flat_map(|w| &w.tabs).any(|t| term::keeps_awake(t.kind, t.status));
+        if awake != self.keep_awake {
+            self.keep_awake = awake;
+            pterminal_core::platform::keep_awake(awake);
+        }
         // FINAL-REVIEW FINDING 1: flush deferred submit Enters for messages
         // whose text was typed into a tab's PTY `SUBMIT_DELAY` ago (see
         // `pending_submit`'s docs for why the `\r` cannot ride along with the
@@ -109,6 +114,7 @@ impl PtApp {
         // `status` are this frame's values — an Enter must not be written into
         // a child that died in the meantime.
         self.flush_pending_submit(ctx);
+        self.type_queued_messages();
         // 6. the throttled agents.json / status.md sweep.
         self.run_housekeeping();
     }
@@ -250,6 +256,7 @@ impl PtApp {
         // N session-id updates landing in the same frame cost one
         // `state.json` write, not N.
         let mut session_changed = false;
+        let mut needs_attention = false;
         // Tab ids whose armed handoff saw its Stop event this frame —
         // resolved after the loop (`finish_handoff` needs `&mut self`).
         let mut handoff_fired: Vec<u64> = Vec::new();
@@ -344,11 +351,22 @@ impl PtApp {
                     // already have and returns the identical answer.
                     let contents = std::fs::read_to_string(&path).unwrap_or_default();
                     let records = hooks::parse_events(&contents);
-                    let status = hooks::status_from_records(&records);
                     for ws in &mut self.workspaces {
                         for tab in &mut ws.tabs {
                             if tab.id != id || tab.kind != TabKind::Agent {
                                 continue;
+                            }
+                            // Only events not seen before may change the
+                            // status: re-deriving it from the whole file
+                            // would undo `status_after_enter` on the next
+                            // event that carries no status of its own.
+                            let unseen = &records[tab.events_seen.min(records.len())..];
+                            let status = match hooks::status_from_records(unseen) {
+                                AgentStatus::Unknown => tab.status,
+                                status => status,
+                            };
+                            if unseen.iter().any(|r| r.event == "UserPromptSubmit") {
+                                tab.term.set_draft(Default::default());
                             }
                             // Task 2 (richer live status): `last_activity`
                             // only advances to "now" when `status` actually
@@ -366,6 +384,7 @@ impl PtApp {
                                 status,
                                 std::time::SystemTime::now(),
                             );
+                            needs_attention |= new_status == AgentStatus::NeedsYou && tab.status != new_status;
                             tab.status = new_status;
                             tab.last_activity = new_last_activity;
                             if let Some(sid) = hooks::latest_session_id(&records) {
@@ -391,9 +410,8 @@ impl PtApp {
                             // is judged exactly once) decides the outcome.
                             // Deferred to after this loop — spawning the
                             // replacement tab needs `&mut self`.
-                            let seen = tab.events_seen.min(records.len());
                             if tab.handoff_armed.is_some()
-                                && records[seen..].iter().any(|r| r.event == "Stop")
+                                && unseen.iter().any(|r| matches!(r.event.as_str(), "Stop" | "StopFailure"))
                             {
                                 handoff_fired.push(tab.id);
                             }
@@ -429,6 +447,11 @@ impl PtApp {
                 }
             }
         }
+        if needs_attention && ctx.input(|i| i.viewport().focused) == Some(false) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
         if session_changed {
             self.persist();
         }
@@ -456,7 +479,10 @@ impl PtApp {
         // messages.jsonl branch already ran in above — nothing here depends
         // on that ordering, it's just "handle every kind of watcher event
         // exactly once per frame" grouped together.
-        if commands_ready {
+        // A closing window leaves commands for the process that waits to
+        // replace it (`commands::claim`).
+        if commands_ready && !ctx.input(|i| i.viewport().close_requested()) {
+            self.come_forward_if_asked(ctx);
             self.drain_resume_commands(ctx);
         }
     }
@@ -617,7 +643,7 @@ impl PtApp {
 mod tests {
     use super::*;
     use crate::tabs::PendingClaim;
-    use crate::test_support::{app_with_tabs, bare_app, exit_and_drain, ws_with_name};
+    use crate::test_support::{agent_tab, app_with_tabs, bare_app, exit_and_drain, ws_with_name};
     use std::collections::HashSet;
 
     // ---- Task P4: per-frame housekeeping throttle -------------------------
@@ -657,6 +683,123 @@ mod tests {
              otherwise this test proves nothing"
         );
     }
+
+    /// Writes `lines` to tab `id`'s events file in the watched `dir` and runs
+    /// frames until the app has read them.
+    fn feed_events(app: &mut PtApp, ctx: &egui::Context, dir: &std::path::Path, id: u64, lines: &str) {
+        use std::io::Write;
+        let path = dir.join(format!("tab-{id}.events"));
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        f.write_all(lines.as_bytes()).unwrap();
+        drop(f);
+        let want = hooks::parse_events(&std::fs::read_to_string(&path).unwrap()).len();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            app.drain_events(ctx);
+            let tab = app.workspaces.iter().flat_map(|w| &w.tabs).find(|t| t.id == id).unwrap();
+            if tab.events_seen == want {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "events never reached the app");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// An app with one agent tab per `(id, status)`, watching `dir` for
+    /// their events files.
+    fn watched_app(ctx: &egui::Context, dir: &std::path::Path, tabs: &[(u64, AgentStatus)]) -> PtApp {
+        let tabs = tabs
+            .iter()
+            .map(|&(id, status)| agent_tab(ctx, id, dir, &format!("agent-{id}"), status))
+            .collect();
+        let mut app = app_with_tabs(dir.to_path_buf(), dir.to_path_buf(), tabs);
+        let (w, rx, skipped) = crate::watcher::spawn_watcher(vec![dir.to_path_buf()]).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        app.watcher = Some((w, rx));
+        app
+    }
+
+    #[test]
+    fn an_answered_agent_stays_working_through_later_statusless_events() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = watched_app(&ctx, dir.path(), &[(90_800, AgentStatus::Unknown)]);
+
+        feed_events(&mut app, &ctx, dir.path(), 90_800, "UserPromptSubmit\nNotification\n");
+        assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::NeedsYou);
+
+        let tab = &mut app.workspaces[0].tabs[0];
+        tab.status = term::status_after_enter(tab.status, tab.provider);
+        assert_eq!(tab.status, AgentStatus::Working);
+
+        feed_events(&mut app, &ctx, dir.path(), 90_800, "SubagentStop\n");
+        assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::Working, "the old Notification must not count twice");
+        feed_events(&mut app, &ctx, dir.path(), 90_800, "Notification\n");
+        assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::NeedsYou, "a new question must count");
+        feed_events(&mut app, &ctx, dir.path(), 90_800, "StopFailure\n");
+        assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::Idle);
+
+        exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+    }
+
+    #[test]
+    fn an_unfocused_window_asks_for_attention_once_per_question() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = watched_app(&ctx, dir.path(), &[(90_810, AgentStatus::Working)]);
+
+        let mut requests = |focused: bool, lines: &str| {
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+            let out = ctx.run(input, |ctx| feed_events(&mut app, ctx, dir.path(), 90_810, lines));
+            out.viewport_output
+                .values()
+                .flat_map(|v| &v.commands)
+                .filter(|c| matches!(c, egui::ViewportCommand::RequestUserAttention(_)))
+                .count()
+        };
+        assert_eq!(requests(false, "Notification\n"), 1);
+        assert_eq!(requests(false, "Notification\n"), 0, "still the same wait");
+        assert_eq!(requests(false, "Stop\n"), 0);
+        assert_eq!(requests(true, "Notification\n"), 0, "the user is already here");
+
+        exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+    }
+
+    #[test]
+    fn a_second_launch_brings_this_window_to_the_front() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with_tabs(dir.path().to_path_buf(), dir.path().to_path_buf(), vec![]);
+        let focused = || {
+            let out = ctx.run(Default::default(), |ctx| app.come_forward_if_asked(ctx));
+            out.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::Focus))
+        };
+        assert!(!focused());
+        std::fs::create_dir_all(dir.path().join("commands")).unwrap();
+        std::fs::write(dir.path().join("commands/focus.request"), "").unwrap();
+        assert!(focused());
+        assert!(!focused(), "once per request");
+    }
+
+    #[test]
+    fn the_machine_stays_awake_until_the_last_agent_stops_working() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app =
+            watched_app(&ctx, dir.path(), &[(90_820, AgentStatus::Working), (90_821, AgentStatus::Working)]);
+        app.drain_events(&ctx);
+        assert!(app.keep_awake);
+        feed_events(&mut app, &ctx, dir.path(), 90_820, "Stop\n");
+        assert!(app.keep_awake, "the other one still works");
+        feed_events(&mut app, &ctx, dir.path(), 90_821, "Notification\n");
+        assert!(!app.keep_awake);
+
+        for tab in &mut app.workspaces[0].tabs {
+            exit_and_drain(&mut tab.term);
+        }
+    }
+
     // --- wave 2: sampler cadence policy --------------------------------------
 
     /// The cadence policy end to end through `drain_events`: no tabs →

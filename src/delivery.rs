@@ -1,14 +1,23 @@
 //! Inter-agent message delivery and the per-workspace roster file, split
 //! out of `app.rs` in A1 step 5: `deliver_messages` (reads a workspace's
 //! `messages.jsonl` forward from its `msg_offset`, resolves each target
-//! through `messages::resolve_target` and types the text into the right
-//! tab's PTY), the two per-frame follow-ups `drain_events` calls —
-//! `retry_partial_deliveries` for a trailing half-written line and
+//! through `messages::resolve_target` and queues the text for the right
+//! tab), the per-frame follow-ups `drain_events` calls —
+//! `retry_partial_deliveries` for a trailing half-written line,
+//! `type_queued_messages`, which types the next message into a tab's PTY, and
 //! `flush_pending_submit` for the deferred Enter that makes a delivery
 //! actually submit — and `maintain_roster`, which keeps every workspace's
 //! `.pterminal/agents.json` in step with its live agent tabs.
 //!
-//! Owns `pending_submit`, `partial_pending` and `roster_written`, and is
+//! **When a message waits.** A tab's messages stay queued, in order, while
+//! the tab needs an answer from the user (the Enter could approve a
+//! permission dialog) and while the user has unsent text in it (the message
+//! would be glued onto it); both are checked again right before the Enter.
+//! The first wait has no limit. The second ends [`DRAFT_HOLD`] after the
+//! last keystroke, because "unsent text" is a guess (`pterminal_term::Draft`)
+//! that can be wrong.
+//!
+//! Owns `message_queue`, `pending_submit`, `partial_pending` and `roster_written`, and is
 //! the only writer of `Workspace::msg_offset` (advanced, then
 //! `persist`ed, once per consumed batch — see `PERSIST_DEBOUNCE` for why
 //! a burst of those persists is cheap). It writes into tabs' PTYs
@@ -24,8 +33,10 @@ use crate::app::PtApp;
 use crate::hooks::AgentStatus;
 use crate::messages;
 use crate::shared_ctx;
-use crate::term::TabKind;
+use crate::state::QueuedMessage;
+use crate::term::{Tab, TabKind};
 use eframe::egui;
+use std::time::Instant;
 
 /// How long after a delivered message's text is typed into a tab's PTY the
 /// deferred Enter is sent, and the repaint cadence used to get there. Long
@@ -34,7 +45,114 @@ use eframe::egui;
 /// [`PtApp::pending_submit`].
 pub(crate) const SUBMIT_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// How long after the user's last keystroke their unsent text holds messages
+/// back: long enough to think in the middle of a sentence, short enough that
+/// a wrong guess about the draft only delays a message.
+pub(crate) const DRAFT_HOLD: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn draft_holds(since: Option<Instant>, now: Instant) -> bool {
+    since.is_some_and(|t| now.saturating_duration_since(t) < DRAFT_HOLD)
+}
+
+/// What `tab`'s messages are waiting for, or `None` when one can be typed.
+pub(crate) fn hold_reason(tab: &Tab) -> Option<&'static str> {
+    if tab.status == AgentStatus::NeedsYou {
+        Some("you answer the agent")
+    } else if draft_holds(tab.term.draft().since(), Instant::now()) {
+        Some("you send or clear what you typed")
+    } else {
+        None
+    }
+}
+
+/// How many of `tab_id`'s messages are waiting, not counting one whose Enter
+/// is merely [`SUBMIT_DELAY`] away.
+pub(crate) fn held_count(queue: &[QueuedMessage], pending: &[(u64, Instant)], tab_id: u64) -> usize {
+    let now = Instant::now();
+    let submitting = pending.iter().any(|&(id, due)| id == tab_id && due > now);
+    queue.iter().filter(|m| m.tab_id == tab_id && !(m.typed && submitting)).count()
+}
+
+fn can_receive(tab: &Tab) -> bool {
+    tab.missing_dir.is_none() && tab.status != AgentStatus::Exited && tab.term.exited().is_none()
+}
+
 impl PtApp {
+    fn queue_message(&mut self, tab_id: u64, text: String) {
+        self.message_queue.push(QueuedMessage { tab_id, text, typed: false, not_before: None });
+    }
+
+    /// Types the next queued message into every tab that can take one and
+    /// queues its Enter. A message for an exited tab waits for a restart; one
+    /// for a closed tab is dropped with a notice.
+    pub(crate) fn type_queued_messages(&mut self) {
+        if self.message_queue.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut seen = std::collections::HashSet::new();
+        let mut closed = std::collections::HashSet::new();
+        for m in &mut self.message_queue {
+            if !seen.insert(m.tab_id) || self.pending_submit.iter().any(|(id, _)| *id == m.tab_id) {
+                continue;
+            }
+            // Typed but no Enter pending: the child it was typed into is gone.
+            m.typed = false;
+            let Some(tab) = self.workspaces.iter_mut().flat_map(|w| &mut w.tabs).find(|t| t.id == m.tab_id) else {
+                closed.insert(m.tab_id);
+                continue;
+            };
+            if !can_receive(tab) || hold_reason(tab).is_some() || m.not_before.is_some_and(|t| t > now) {
+                continue;
+            }
+            tab.term.write_input(&m.text);
+            m.typed = true;
+            self.pending_submit.push((m.tab_id, Instant::now() + SUBMIT_DELAY));
+        }
+        if !closed.is_empty() {
+            let before = self.message_queue.len();
+            self.message_queue.retain(|m| !closed.contains(&m.tab_id));
+            let dropped = before - self.message_queue.len();
+            self.error.get_or_insert(format!("{dropped} held message(s) dropped: the agent's tab was closed"));
+            self.persist();
+        }
+    }
+
+    /// The message in `tab_id`'s input box has been sent. The next one waits
+    /// [`SUBMIT_DELAY`], or its text would share a burst with this Enter.
+    fn message_sent(&mut self, tab_id: u64) {
+        let Some(i) = self.message_queue.iter().position(|m| m.tab_id == tab_id && m.typed) else { return };
+        self.message_queue.remove(i);
+        self.delay_messages(tab_id);
+        self.persist();
+    }
+
+    fn delay_messages(&mut self, tab_id: u64) {
+        let settled = Instant::now() + SUBMIT_DELAY;
+        for m in self.message_queue.iter_mut().filter(|m| m.tab_id == tab_id) {
+            m.not_before = Some(settled);
+        }
+    }
+
+    /// The user pressed Enter in `tab_id`. When it did not answer a dialog
+    /// (`answering`) and a message was waiting in the input box, that Enter
+    /// sent the message, and ours would be one too many.
+    pub(crate) fn user_pressed_enter(&mut self, tab_id: u64, answering: bool) {
+        self.delay_messages(tab_id);
+        let now = Instant::now();
+        if answering {
+            for (_, due) in self.pending_submit.iter_mut().filter(|(id, _)| *id == tab_id) {
+                *due = (*due).max(now + SUBMIT_DELAY);
+            }
+            return;
+        }
+        let before = self.pending_submit.len();
+        self.pending_submit.retain(|&(id, due)| id != tab_id || due > now);
+        if self.pending_submit.len() != before {
+            self.message_sent(tab_id);
+        }
+    }
+
     /// Step 7 (continued): retries delivery for every workspace whose last
     /// `deliver_messages` call left a trailing partial line unconsumed
     /// (`partial_pending`), even without a fresh watcher event this frame.
@@ -53,7 +171,8 @@ impl PtApp {
     /// FINAL-REVIEW FINDING 1: writes the deferred submit Enter for every
     /// `pending_submit` entry whose `due` has passed — as its own PTY burst,
     /// which is the whole point (see [`PtApp::pending_submit`]'s docs) —
-    /// drops entries whose tab is gone or exited, and keeps the app awake
+    /// keeps an entry waiting when [`hold_reason`] appeared since the text
+    /// was typed, drops entries whose tab is gone or exited, and keeps the app awake
     /// until the queue drains. Called once per frame by `drain_events`,
     /// and it MUST stay after the poll loop there: `exited()`/`status` have
     /// to be this frame's values so an Enter is never written into a child
@@ -63,6 +182,7 @@ impl PtApp {
         if !self.pending_submit.is_empty() {
             let now = std::time::Instant::now();
             let mut still_pending: Vec<(u64, std::time::Instant)> = Vec::new();
+            let mut sent: Vec<u64> = Vec::new();
             for (tab_id, due) in std::mem::take(&mut self.pending_submit) {
                 if due > now {
                     still_pending.push((tab_id, due));
@@ -75,8 +195,13 @@ impl PtApp {
                 // to, and writing into a dead PTY is a no-op at best.
                 for ws in &mut self.workspaces {
                     if let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        if tab.status != AgentStatus::Exited && tab.term.exited().is_none() {
+                        if can_receive(tab) {
+                            if hold_reason(tab).is_some() {
+                                still_pending.push((tab_id, due));
+                                break;
+                            }
                             tab.term.write_input("\r");
+                            sent.push(tab_id);
                             // Same rule as a hand-typed Enter in `ui.rs`:
                             // a provider that only reports turn completion
                             // (Codex) can't flip itself to Working, so the
@@ -90,12 +215,16 @@ impl PtApp {
                 }
             }
             self.pending_submit = still_pending;
+            for tab_id in sent {
+                self.message_sent(tab_id);
+            }
             // Keep the app awake until the queue drains: `update`'s heartbeat
             // is 500 ms, which would stretch a 150 ms submit delay more than
             // three-fold and make delivery feel (and, for a mid-task agent,
             // behave) laggy.
             if let Some(soonest) =
-                self.pending_submit.iter().map(|(_, due)| due.saturating_duration_since(now)).min()
+                // A held entry is overdue and must not cause a repaint loop.
+                self.pending_submit.iter().filter(|(_, due)| *due > now).map(|(_, due)| *due - now).min()
             {
                 ctx.request_repaint_after(soonest);
             }
@@ -156,9 +285,10 @@ impl PtApp {
     }
 
     /// Step 7: delivers every message newly appended to workspace
-    /// `ws_idx`'s `messages.jsonl` since `ws.meta.msg_offset`, into the
-    /// target agent tab's PTY via `TabTerm::write_input` — the same path
-    /// real keystrokes take. Called from three places: a filesystem-watcher
+    /// `ws_idx`'s `messages.jsonl` since `ws.meta.msg_offset`: queues each
+    /// for its target agent tab and types whatever can be typed right away
+    /// ([`PtApp::type_queued_messages`]). The queue is saved together with
+    /// the offset, so a held message survives a restart. Called from three places: a filesystem-watcher
     /// event on that workspace's `messages.jsonl`, the heartbeat retry for a
     /// workspace with a known trailing partial line (`self.partial_pending`),
     /// and once per workspace at app startup (`PtApp::new`) so messages
@@ -283,12 +413,8 @@ impl PtApp {
             let from_label: &str = if is_orchestrator { "orchestrator" } else { &m.from };
             match resolution {
                 messages::TargetResolution::Deliver { ws_index, tab_index } => {
-                    let tab = &mut self.workspaces[*ws_index].tabs[*tab_index];
-                    let tab_id = tab.id;
-                    // finding 1: text now, Enter later (see `pending_submit`)
-                    tab.term
-                        .write_input(&format!("[message from {from_label}] {}", messages::flatten(&m.text)));
-                    self.pending_submit.push((tab_id, std::time::Instant::now() + SUBMIT_DELAY));
+                    let tab_id = self.workspaces[*ws_index].tabs[*tab_index].id;
+                    self.queue_message(tab_id, format!("[message from {from_label}] {}", messages::flatten(&m.text)));
                 }
                 messages::TargetResolution::Orchestrator => {
                     if is_orchestrator {
@@ -298,8 +424,8 @@ impl PtApp {
                             .get_or_insert_with(|| format!("'{}' (cannot message itself)", m.to));
                     } else {
                         let orch_idx = self.orchestrator_index();
-                        let target = orch_idx.and_then(|oi| self.workspaces.get_mut(oi)).and_then(|orch_ws| {
-                            orch_ws.tabs.iter_mut().find(|t| {
+                        let target = orch_idx.and_then(|oi| self.workspaces.get(oi)).and_then(|orch_ws| {
+                            orch_ws.tabs.iter().find(|t| {
                                 t.kind == TabKind::Agent
                                     && t.title == "orchestrator"
                                     && t.status != AgentStatus::Exited
@@ -309,11 +435,10 @@ impl PtApp {
                         match target {
                             Some(tab) => {
                                 let tab_id = tab.id;
-                                tab.term.write_input(&format!(
-                                    "[message from {from_label}] {}",
-                                    messages::flatten(&m.text)
-                                ));
-                                self.pending_submit.push((tab_id, std::time::Instant::now() + SUBMIT_DELAY));
+                                self.queue_message(
+                                    tab_id,
+                                    format!("[message from {from_label}] {}", messages::flatten(&m.text)),
+                                );
                             }
                             None => {
                                 undeliverable.get_or_insert_with(|| format!("'{}' (no such running agent)", m.to));
@@ -333,18 +458,18 @@ impl PtApp {
                         undeliverable.get_or_insert_with(|| format!("'{}' (no matching agents)", m.to));
                     } else {
                         for &(ws_index, tab_index) in targets {
-                            let tab = &mut self.workspaces[ws_index].tabs[tab_index];
-                            let tab_id = tab.id;
-                            tab.term.write_input(&format!(
-                                "[broadcast from {from_label}] {}",
-                                messages::flatten(&m.text)
-                            ));
-                            self.pending_submit.push((tab_id, std::time::Instant::now() + SUBMIT_DELAY));
+                            let tab_id = self.workspaces[ws_index].tabs[tab_index].id;
+                            self.queue_message(
+                                tab_id,
+                                format!("[broadcast from {from_label}] {}", messages::flatten(&m.text)),
+                            );
                         }
                     }
                 }
             }
         }
+
+        self.type_queued_messages();
 
         let mut error_parts: Vec<String> = Vec::new();
         if let Some(reason) = undeliverable {
@@ -526,6 +651,150 @@ mod tests {
         app.drain_events(&ctx);
 
         assert!(app.pending_submit.is_empty(), "due entries must always leave the queue");
+    }
+
+    // ---- holding messages back ----
+
+    /// An app with one agent tab "target" (a shell), and `texts` waiting for
+    /// it in the workspace's outbox.
+    fn app_with_messages(
+        ctx: &egui::Context, dir: &std::path::Path, id: u64, status: AgentStatus, texts: &[&str],
+    ) -> PtApp {
+        std::fs::create_dir_all(dir.join(".pterminal")).unwrap();
+        let lines: String = texts
+            .iter()
+            .map(|t| format!("{{\"to\":\"target\",\"from\":\"a\",\"text\":\"{t}\"}}\n"))
+            .collect();
+        std::fs::write(shared_ctx::messages_path(dir), lines).unwrap();
+        let tab = agent_tab(ctx, id, dir, "target", status);
+        app_with_tabs(dir.to_path_buf(), dir.to_path_buf(), vec![tab])
+    }
+
+    fn drain_until(app: &mut PtApp, ctx: &egui::Context, what: &str, done: impl Fn(&PtApp) -> bool) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            app.drain_events(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn held(app: &PtApp) -> usize {
+        held_count(&app.message_queue, &app.pending_submit, app.workspaces[0].tabs[0].id)
+    }
+
+    #[test]
+    fn messages_wait_in_order_while_the_agent_needs_an_answer() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_messages(&ctx, dir.path(), 90_340, AgentStatus::NeedsYou, &["first", "second"]);
+
+        app.deliver_messages(0);
+        app.drain_events(&ctx);
+        assert!(app.pending_submit.is_empty(), "no Enter may be queued for a dialog");
+        assert_eq!(held(&app), 2);
+        assert!(app.workspaces[0].meta.msg_offset > 0);
+
+        app.workspaces[0].tabs[0].status = AgentStatus::Idle;
+        app.drain_events(&ctx);
+        assert_eq!(app.pending_submit.len(), 1, "one message at a time");
+        let typed: Vec<_> = app.message_queue.iter().map(|m| (m.text.as_str(), m.typed)).collect();
+        assert_eq!(typed, [("[message from a] first", true), ("[message from a] second", false)]);
+        drain_until(&mut app, &ctx, "both sent", |a| a.message_queue.is_empty() && a.pending_submit.is_empty());
+
+        exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+    }
+
+    #[test]
+    fn messages_wait_while_the_user_has_unsent_text() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_messages(&ctx, dir.path(), 90_341, AgentStatus::Idle, &["ping"]);
+
+        app.workspaces[0].tabs[0].term.paste_str("half a sen");
+        app.deliver_messages(0);
+        app.drain_events(&ctx);
+        assert!(app.pending_submit.is_empty());
+        assert_eq!(held(&app), 1);
+
+        app.workspaces[0].tabs[0].term.paste_str("\r");
+        app.user_pressed_enter(90_341, false);
+        app.drain_events(&ctx);
+        assert!(app.pending_submit.is_empty(), "the text must not share a burst with the user's Enter");
+        drain_until(&mut app, &ctx, "sending the draft releases the message", |a| a.message_queue.is_empty());
+
+        exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+    }
+
+    #[test]
+    fn a_forgotten_draft_does_not_hold_messages_forever() {
+        let now = Instant::now();
+        assert!(draft_holds(Some(now), now));
+        assert!(draft_holds(Some(now), now + DRAFT_HOLD / 2));
+        assert!(!draft_holds(Some(now), now + DRAFT_HOLD));
+        assert!(!draft_holds(None, now));
+    }
+
+    #[test]
+    fn the_enter_is_checked_again_before_it_is_sent() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_messages(&ctx, dir.path(), 90_342, AgentStatus::Working, &["ping"]);
+        app.deliver_messages(0);
+        assert_eq!(app.pending_submit.len(), 1);
+        let wait = || std::thread::sleep(SUBMIT_DELAY + std::time::Duration::from_millis(20));
+
+        // A dialog opens between the text and its Enter.
+        app.workspaces[0].tabs[0].status = AgentStatus::NeedsYou;
+        wait();
+        app.drain_events(&ctx);
+        assert_eq!(app.pending_submit.len(), 1, "the Enter must wait");
+        assert_eq!(held(&app), 1);
+
+        // Answered, but now the user is typing behind the message.
+        app.workspaces[0].tabs[0].status = AgentStatus::Working;
+        app.user_pressed_enter(90_342, true);
+        app.workspaces[0].tabs[0].term.paste_str("and also");
+        wait();
+        app.drain_events(&ctx);
+        assert_eq!(app.pending_submit.len(), 1, "the Enter must wait");
+
+        // Their own Enter sends both; ours would be a second one.
+        app.workspaces[0].tabs[0].term.paste_str("\r");
+        app.user_pressed_enter(90_342, false);
+        assert!(app.pending_submit.is_empty() && app.message_queue.is_empty());
+
+        exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+    }
+
+    #[test]
+    fn held_messages_survive_a_restart_and_closing_the_tab_reports_them() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_messages(&ctx, dir.path(), 90_343, AgentStatus::NeedsYou, &["ping"]);
+        app.deliver_messages(0);
+        app.flush_persist();
+        exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+
+        let (saved, _) = state::load(dir.path());
+        assert!(saved.workspaces[0].msg_offset > 0, "the outbox will not be read from the start again");
+        let mut app = app_with_tabs(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            vec![agent_tab(&ctx, 90_343, dir.path(), "target", AgentStatus::Idle)],
+        );
+        app.message_queue = saved.queued_messages;
+        app.drain_events(&ctx);
+        assert_eq!(app.pending_submit.len(), 1, "the restored message must be delivered");
+        flush_pending_submit(&mut app, &ctx);
+        assert!(app.message_queue.is_empty());
+        exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+
+        app.queue_message(90_343, "late".into());
+        app.workspaces[0].tabs.clear();
+        app.drain_events(&ctx);
+        assert!(app.message_queue.is_empty());
+        assert!(app.error.unwrap_or_default().contains("dropped"));
     }
 
     // ---- deliver_messages: cross-workspace routing (Task 4) ----

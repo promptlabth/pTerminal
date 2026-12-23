@@ -68,6 +68,22 @@ pub struct Workspace {
     pub is_orchestrator: bool,
 }
 
+/// A message accepted from a `messages.jsonl` whose Enter has not been sent
+/// to its tab yet. Saved, because the workspace's `msg_offset` has already
+/// moved past it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct QueuedMessage {
+    pub tab_id: u64,
+    pub text: String,
+    /// The text is in the tab's input box and waits for its Enter.
+    #[serde(skip)]
+    pub typed: bool,
+    /// Earliest time to type it, so it does not run into the Enter of the
+    /// message before it.
+    #[serde(skip)]
+    pub not_before: Option<std::time::Instant>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct AppState {
     #[serde(default)]
@@ -76,10 +92,21 @@ pub struct AppState {
     pub next_tab_id: u64,
     #[serde(default)]
     pub active_ws: usize,
+    #[serde(default)]
+    pub queued_messages: Vec<QueuedMessage>,
 }
 
+/// The state directory: `PTERMINAL_STATE_DIR` when set to an absolute path
+/// (a second copy, or a test run, that must not touch the installed app's
+/// files), else `<config dir>/pterminal`.
 pub fn default_base() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("pterminal")
+    base_from(std::env::var_os("PTERMINAL_STATE_DIR"))
+}
+
+fn base_from(over: Option<std::ffi::OsString>) -> PathBuf {
+    over.map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("pterminal"))
 }
 
 fn state_file(base: &Path) -> PathBuf { base.join("state.json") }
@@ -122,35 +149,94 @@ pub fn launch_profile_for_cwd(
     Ok(profiles.by_cwd.get(cwd).filter(|p| !p.is_empty()).cloned())
 }
 
+fn prev_file(base: &Path) -> PathBuf { base.join("state.json.prev") }
+
+/// Reads `state.json`. The second value tells the user what went wrong.
+///
+/// `state.json.prev` is the last file that loaded without a fault, and what
+/// is used when `state.json` cannot be. A damaged file is kept as
+/// `state.json.bak`.
 pub fn load(base: &Path) -> (AppState, Option<String>) {
     let file = state_file(base);
-    match std::fs::read_to_string(&file) {
+    let bytes = match std::fs::read(&file) {
+        Ok(b) => b,
+        // FINDING 2: distinguish NotFound (first-run) from other read errors
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (AppState::default(), None),
         Err(e) => {
-            // FINDING 2: distinguish NotFound (first-run) from other read errors
-            if e.kind() == std::io::ErrorKind::NotFound {
-                (AppState::default(), None)
-            } else {
-                (AppState::default(), Some(format!(
-                    "could not read state.json ({e}); starting with empty state (file left in place)"
-                )))
+            let (state, using) = load_prev(base);
+            return (state, Some(format!("could not read state.json ({e}, file left in place); {using}")));
+        }
+    };
+    match parse(&bytes) {
+        Ok((s, 0)) => {
+            let _ = copy_over(base, &file, &prev_file(base));
+            (s, None)
+        }
+        Ok((s, dropped)) => {
+            let kept = match std::fs::copy(&file, base.join("state.json.bak")) {
+                Ok(_) => "the original is in state.json.bak".to_string(),
+                Err(e) => format!("could not back up the original ({e})"),
+            };
+            (s, Some(format!("{dropped} unreadable workspace(s) in state.json skipped; {kept}")))
+        }
+        Err(e) => {
+            // FINDING 1: check rename result and report backup failures
+            let kept = match std::fs::rename(&file, base.join("state.json.bak")) {
+                Ok(_) => "backed up to state.json.bak".to_string(),
+                Err(e) => format!("failed to back up ({e}), corrupt file left in place"),
+            };
+            let (state, using) = load_prev(base);
+            (state, Some(format!("state.json was corrupt ({e}); {kept}, {using}")))
+        }
+    }
+}
+
+/// The state in `state.json.prev`, or an empty one, and which it was. A good
+/// one is put back as `state.json`: without that file the next launch would
+/// look like a first run.
+fn load_prev(base: &Path) -> (AppState, &'static str) {
+    let prev = prev_file(base);
+    match std::fs::read(&prev).ok().and_then(|b| parse(&b).ok()) {
+        Some((s, _)) => {
+            if !state_file(base).exists() {
+                let _ = copy_over(base, &prev, &state_file(base));
             }
-        },
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(s) => (s, None),
-            Err(e) => {
-                // FINDING 1: check rename result and report backup failures
-                let bak = base.join("state.json.bak");
-                match std::fs::rename(&file, &bak) {
-                    Ok(_) => (AppState::default(), Some(format!(
-                        "state.json was corrupt ({e}); backed up to state.json.bak, starting fresh"
-                    ))),
-                    Err(rename_err) => (AppState::default(), Some(format!(
-                        "state.json was corrupt ({e}); failed to back up ({rename_err}), corrupt file left in place, starting fresh"
-                    ))),
+            (s, "using the last good copy")
+        }
+        None => (AppState::default(), "starting fresh"),
+    }
+}
+
+/// Copies through a temporary file, so `to` is never half written.
+fn copy_over(base: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = base.join("state.json.copy");
+    std::fs::copy(from, &tmp)?;
+    std::fs::rename(&tmp, to)
+}
+
+/// Parses a state document. A workspace that does not parse is left out and
+/// counted, so that it cannot take the others with it.
+fn parse(bytes: &[u8]) -> serde_json::Result<(AppState, usize)> {
+    let mut doc: serde_json::Value = serde_json::from_slice(bytes)?;
+    let entries = match doc.get_mut("workspaces") {
+        Some(serde_json::Value::Array(list)) => std::mem::take(list),
+        _ => vec![],
+    };
+    let mut state: AppState = serde_json::from_value(doc)?;
+    let saved_active = state.active_ws;
+    let mut dropped = 0;
+    for (i, entry) in entries.into_iter().enumerate() {
+        match serde_json::from_value(entry) {
+            Ok(ws) => state.workspaces.push(ws),
+            Err(_) => {
+                dropped += 1;
+                if i < saved_active {
+                    state.active_ws -= 1;
                 }
             }
-        },
+        }
     }
+    Ok((state, dropped))
 }
 
 /// Writes `state.json` **atomically**: serialize to `state.json.tmp`, flush
@@ -266,6 +352,7 @@ mod tests {
             }],
             next_tab_id: 2,
             active_ws: 0,
+            queued_messages: vec![],
         };
         save(base, &st).unwrap();
         let (loaded, err) = load(base);
@@ -346,6 +433,7 @@ mod tests {
             }],
             next_tab_id: 7,
             active_ws: 0,
+            queued_messages: vec![QueuedMessage { tab_id: 1, text: "hi".into(), typed: false, not_before: None }],
         };
         save(dir.path(), &s).unwrap();
         let (loaded, msg) = load(dir.path());
@@ -400,6 +488,16 @@ mod tests {
     }
 
     #[test]
+    fn state_dir_override_must_be_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(base_from(Some(dir.path().into())), dir.path());
+        let usual = base_from(None);
+        assert!(usual.ends_with("pterminal"));
+        assert_eq!(base_from(Some("relative".into())), usual);
+        assert_eq!(base_from(Some("".into())), usual);
+    }
+
+    #[test]
     fn missing_file_is_default() {
         let dir = tempfile::tempdir().unwrap();
         let (loaded, msg) = load(dir.path());
@@ -416,6 +514,53 @@ mod tests {
         assert!(msg.is_some());
         assert!(dir.path().join("state.json.bak").exists());
         assert!(!dir.path().join("state.json").exists());
+    }
+
+    fn three_workspaces() -> AppState {
+        let names = ["a", "b", "c"].map(|n| format!(r#"{{"name":"{n}","repo_path":"/{n}"}}"#)).join(",");
+        parse(format!(r#"{{"workspaces":[{names}],"next_tab_id":7,"active_ws":2}}"#).as_bytes()).unwrap().0
+    }
+
+    #[test]
+    fn a_corrupt_file_falls_back_to_the_last_one_that_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = three_workspaces();
+        save(dir.path(), &good).unwrap();
+        assert_eq!(load(dir.path()), (good.clone(), None));
+
+        for torn in [&b"{not json"[..], b"", b"\0\0\0\0", b"\xff\xfe"] {
+            std::fs::write(dir.path().join("state.json"), torn).unwrap();
+            let (loaded, msg) = load(dir.path());
+            assert_eq!(loaded, good, "{torn:?}");
+            assert!(msg.unwrap().contains("last good copy"), "{torn:?}");
+            assert_eq!(std::fs::read(dir.path().join("state.json.bak")).unwrap(), torn);
+            // Killed before the first save: the next launch still has it.
+            assert_eq!(load(dir.path()), (good.clone(), None));
+        }
+    }
+
+    #[test]
+    fn one_malformed_workspace_does_not_drop_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = three_workspaces();
+        save(dir.path(), &good).unwrap();
+        load(dir.path());
+
+        let file = dir.path().join("state.json");
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        doc["workspaces"][1]["saved_tabs"] = serde_json::json!("not a list");
+        let damaged = doc.to_string();
+        std::fs::write(&file, &damaged).unwrap();
+
+        let (loaded, msg) = load(dir.path());
+        let names: Vec<_> = loaded.workspaces.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["a", "c"]);
+        assert_eq!(loaded.active_ws, 1, "still on c");
+        assert_eq!(loaded.next_tab_id, 7);
+        assert!(msg.unwrap().starts_with("1 unreadable workspace"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("state.json.bak")).unwrap(), damaged);
+        let prev = std::fs::read(prev_file(dir.path())).unwrap();
+        assert_eq!(parse(&prev).unwrap(), (good, 0), "a damaged file is not the last good one");
     }
 
     #[test]
@@ -483,6 +628,7 @@ mod tests {
             }],
             next_tab_id: 1,
             active_ws: 0,
+            queued_messages: vec![],
         };
         save(dir.path(), &s).unwrap();
         let (loaded, msg) = load(dir.path());

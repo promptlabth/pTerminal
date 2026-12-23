@@ -147,6 +147,25 @@ pub mod font_names {
     }
 }
 
+/// Keeps the machine from going to sleep by itself while `on`; the display may
+/// still turn off. Windows ties this to the calling thread, so always call it
+/// from the same one. No-op elsewhere.
+pub fn keep_awake(on: bool) {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetThreadExecutionState(flags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        // SAFETY: takes flags by value and touches no memory of ours.
+        unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 /// The user's locale as a BCP-47-ish name (`ja-JP`), or empty. Windows asks
 /// the OS; Unix reads `LC_ALL`, `LC_MESSAGES`, then `LANG` (`ja_JP.UTF-8`).
 pub fn user_locale_name() -> String {

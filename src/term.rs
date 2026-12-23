@@ -778,6 +778,21 @@ impl Tab {
     }
 }
 
+/// The status a tab takes when the user presses Enter in it: an agent that
+/// was waiting for an answer has it now and works on. No hook reports that,
+/// so without this the tab stays amber until the turn's `Stop`.
+pub fn status_after_enter(status: AgentStatus, provider: crate::provider::AgentProvider) -> AgentStatus {
+    match status {
+        AgentStatus::NeedsYou => AgentStatus::Working,
+        _ => provider.status_on_enter().unwrap_or(status),
+    }
+}
+
+/// Whether a tab in this state is a reason not to let the machine sleep.
+pub fn keeps_awake(kind: TabKind, status: AgentStatus) -> bool {
+    kind == TabKind::Agent && status == AgentStatus::Working
+}
+
 /// Decides the `(status, last_activity)` pair to store back onto a tab,
 /// given its PRIOR `(status, last_activity)` and a freshly parsed `status`
 /// (Task 2: richer live status). Called from `PtApp::drain_events` right
@@ -938,6 +953,7 @@ mod tests {
             session_id: None,
             tool_desc: tool_desc.map(str::to_string),
             transcript_path: None,
+            notification_type: None,
         }
     }
 
@@ -1154,6 +1170,16 @@ mod tests {
     /// `last_activity` untouched — this is what keeps status.md's `last
     /// active HH:MM:SS` (and therefore the whole file) byte-identical while
     /// an agent's status hasn't actually changed.
+    #[test]
+    fn only_a_working_agent_keeps_the_machine_awake() {
+        use AgentStatus::*;
+        assert!(keeps_awake(TabKind::Agent, Working));
+        assert!(!keeps_awake(TabKind::Shell, Working));
+        for status in [NeedsYou, Idle, Exited, Unknown] {
+            assert!(!keeps_awake(TabKind::Agent, status), "{status:?}");
+        }
+    }
+
     #[test]
     fn next_status_and_activity_unchanged_status_keeps_prior_last_activity() {
         let now = T0 + Duration::from_secs(999);

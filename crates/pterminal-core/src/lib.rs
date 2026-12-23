@@ -26,6 +26,7 @@
 //! `test_support::lock_orchestrator_dir`) stay in the binary with that lock.
 
 pub mod commands;
+pub mod crash;
 pub mod git;
 pub mod history;
 pub mod hooks;
