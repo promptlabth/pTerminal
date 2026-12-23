@@ -217,7 +217,9 @@ impl TerminalBackend {
                 term.scroll_display(Scroll::Bottom);
             },
             BackendCommand::Paste(text) => {
-                self.pty.write(encode_paste(&text, term.mode().contains(TermMode::BRACKETED_PASTE)));
+                let bytes = encode_paste(&text, term.mode().contains(TermMode::BRACKETED_PASTE));
+                self.draft.observe(&bytes, std::time::Instant::now());
+                self.pty.write(bytes);
                 term.scroll_display(Scroll::Bottom);
             },
             BackendCommand::Scroll(delta) => {
