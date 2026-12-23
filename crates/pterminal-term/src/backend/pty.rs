@@ -59,7 +59,7 @@ pub(super) fn event_channel() -> (EventProxy, mpsc::Receiver<Event>) {
 /// The bytes answering a query the child sent the terminal (device
 /// attributes, cursor position, private modes, colours), or `None` for an
 /// event that asks nothing. A program left unanswered waits out its own
-/// timeout or guesses — Windows Terminal's ConPTY itself queries at startup.
+/// timeout or guesses.
 fn query_reply(event: &Event, theme: &TerminalTheme) -> Option<Vec<u8>> {
     match event {
         Event::PtyWrite(text) => Some(text.clone().into_bytes()),
@@ -120,6 +120,9 @@ pub(super) fn pty_options(
 /// the event loop (and with it the child's PTY) down.
 pub(super) struct PtyTransport {
     notifier: Notifier,
+    /// Every byte sent to the child, for tests of what a gesture types.
+    #[cfg(test)]
+    sent: std::sync::Mutex<Vec<u8>>,
 }
 
 impl PtyTransport {
@@ -189,12 +192,24 @@ impl PtyTransport {
                     }
                 }
             })?;
-        Ok(Self { notifier })
+        Ok(Self {
+            notifier,
+            #[cfg(test)]
+            sent: Default::default(),
+        })
     }
 
     /// Bytes for the child's stdin.
     pub(super) fn write<I: Into<Cow<'static, [u8]>>>(&self, input: I) {
+        let input = input.into();
+        #[cfg(test)]
+        self.sent.lock().unwrap().extend_from_slice(&input);
         self.notifier.notify(input);
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_sent(&self) -> Vec<u8> {
+        std::mem::take(&mut self.sent.lock().unwrap())
     }
 
     /// Tells the child its window changed (SIGWINCH / ConPTY resize).

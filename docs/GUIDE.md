@@ -336,7 +336,12 @@ Shell and agent tabs share the same terminal widget, with these interactions on 
 whatever the running program itself does with your input:
 
 - **Paste** — `Ctrl+V` and `Ctrl+Shift+V` both paste the OS clipboard's text straight into
-  the terminal at the cursor. Neither combination sends an Enter for you.
+  the terminal at the cursor. Neither combination sends an Enter for you. Programs that ask
+  for bracketed paste get the text as one edit, and control characters in it are dropped.
+- **Alt + letter or digit** reaches the program as Meta (`Alt+V` pastes an image in Claude
+  Code), whatever the keyboard layout. `Alt+Enter`, `Ctrl+Enter` and `Ctrl+X` are sent too.
+- **Mouse wheel** — follows the Windows "lines to scroll" setting; touchpads scroll smoothly
+  in proportion. Programs that handle the mouse themselves get one step per wheel notch.
 - **Copy vs. interrupt** — `Ctrl+C` copies the current selection to the OS clipboard when
   there is one; with no selection, it sends an interrupt (`^C`) to the running process, same
   as a plain terminal. `Ctrl+Shift+C` copies the selection when there is one and never sends

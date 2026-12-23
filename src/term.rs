@@ -206,7 +206,7 @@ pub struct Tab {
 /// and keystrokes after it stay clean). The submit `\r` must NOT ride
 /// along — same deferred-Enter rule as message delivery (`pending_submit`).
 pub fn bracketed_paste(text: &str) -> String {
-    format!("\x1b[200~{text}\x1b[201~")
+    String::from_utf8(pterminal_term::encode_paste(text, true)).expect("built from a str")
 }
 
 /// Claude's context window, for the status-bar readout's denominator.

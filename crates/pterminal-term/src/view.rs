@@ -1211,6 +1211,8 @@ pub struct TerminalViewState {
     // rest of this gesture belongs to us and no longer to the app.
     mouse_mode_selecting: bool,
     scroll_pixels: f32,
+    /// The part of a line the wheel has turned but not yet scrolled.
+    wheel_carry: f32,
     current_mouse_position_on_grid: TerminalGridPoint,
 }
 
@@ -1436,9 +1438,8 @@ impl<'a> TerminalView<'a> {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.backend.process_command(BackendCommand::Write(
-                dropped_paths_payload(&dropped).into_bytes(),
-            ));
+            self.backend
+                .process_command(BackendCommand::Paste(dropped_paths_payload(&dropped)));
         }
 
         let pointer_inside = layout.contains_pointer();
@@ -1456,6 +1457,7 @@ impl<'a> TerminalView<'a> {
                         egui::Event::Text(_)
                             | egui::Event::Key { .. }
                             | egui::Event::Copy
+                            | egui::Event::Cut
                             | egui::Event::Paste(_)
                             | egui::Event::MouseWheel { .. }
                             | egui::Event::PointerButton { .. }
@@ -1474,7 +1476,13 @@ impl<'a> TerminalView<'a> {
             state.scrollbar_dragging = false;
         }
 
+        // Alt+letter/digit is sent from the `Key` event (see `alt_key_char`);
+        // the layout's text for the same press must not follow it.
+        let mut alt_key_sent = false;
         for event in events {
+            if let egui::Event::Key { key, pressed: true, modifiers, .. } = &event {
+                alt_key_sent = is_alt_only(modifiers) && alt_key_char(*key, modifiers.shift).is_some();
+            }
             // pTerminal delta (scrollbar): clicks/drags on the right-edge
             // bar retarget the viewport and must NOT start a selection or
             // reach the app as mouse reports. Active only while real
@@ -1590,9 +1598,11 @@ impl<'a> TerminalView<'a> {
             let mut input_actions = vec![];
 
             match event {
+                egui::Event::Text(_) if is_alt_only(&modifiers) && alt_key_sent => {},
                 egui::Event::Text(_)
                 | egui::Event::Key { .. }
                 | egui::Event::Copy
+                | egui::Event::Cut
                 | egui::Event::Paste(_) => {
                     input_actions.push(process_keyboard_event(
                         event,
@@ -1612,6 +1622,7 @@ impl<'a> TerminalView<'a> {
                         self.font.font_type().size,
                         unit,
                         delta,
+                        wheel_scroll_lines(),
                     )
                 },
                 egui::Event::PointerButton {
@@ -1630,12 +1641,12 @@ impl<'a> TerminalView<'a> {
                     &modifiers,
                     pressed,
                 )),
-                egui::Event::PointerMoved(pos) if pointer_inside => {
+                egui::Event::PointerMoved(pos) if pointer_inside || state.is_selecting => {
                     input_actions = process_mouse_move(
                         state,
                         layout,
                         self.backend,
-                        pos,
+                        layout.rect.clamp(pos),
                         &modifiers,
                     )
                 },
@@ -1707,16 +1718,18 @@ impl<'a> TerminalView<'a> {
                 if lines != 0 {
                     // `autoscroll_lines` is positive below the bottom edge
                     // (matching the pointer's downward direction) and
-                    // negative above the top edge. `BackendCommand::Scroll`
+                    // negative above the top edge. `BackendCommand::ScrollView`
                     // follows alacritty's grid semantics instead, where a
                     // positive delta *increases* `display_offset` (scrolls
                     // toward the top/older scrollback) and a negative delta
                     // decreases it (toward the bottom/newest output) — see
                     // `Grid::scroll_display` and `process_mouse_wheel` above.
                     // Dragging below the bottom must scroll toward the
-                    // newest lines, so the sign is flipped here.
+                    // newest lines, so the sign is flipped here. Never
+                    // `Scroll`: in a full-screen app that types arrow keys
+                    // into it for as long as the drag is held.
                     self.backend
-                        .process_command(BackendCommand::Scroll(-lines));
+                        .process_command(BackendCommand::ScrollView(-lines));
 
                     let clamped_y =
                         pos.y.clamp(layout.rect.top(), layout.rect.bottom());
@@ -1901,21 +1914,45 @@ mod wheel_action_tests {
     use super::*;
 
     fn wheel(mode: TermMode, dy: f32) -> Vec<InputAction> {
+        turn(&mut TerminalViewState::default(), mode, dy)
+    }
+
+    fn turn(state: &mut TerminalViewState, mode: TermMode, dy: f32) -> Vec<InputAction> {
+        process_mouse_wheel(state, mode, Modifiers::NONE, 14.0, MouseWheelUnit::Line, Vec2::new(0.0, dy), 3.0)
+    }
+
+    /// Lines scrolled by `n` wheel events of `dy` notches each.
+    fn scrolled(state: &mut TerminalViewState, n: usize, dy: f32) -> i32 {
+        (0..n)
+            .flat_map(|_| turn(state, TermMode::empty(), dy))
+            .map(|a| match a {
+                InputAction::BackendCall(BackendCommand::Scroll(l)) => l,
+                other => panic!("{other:?}"),
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_touchpad_scrolls_as_far_as_the_same_turn_of_a_wheel() {
         let mut state = TerminalViewState::default();
-        process_mouse_wheel(
-            &mut state,
-            mode,
-            Modifiers::NONE,
-            14.0,
-            MouseWheelUnit::Line,
-            Vec2::new(0.0, dy),
-        )
+        assert_eq!(scrolled(&mut state, 10, 0.1), 3);
+        assert_eq!(scrolled(&mut state, 1, -1.0), -3);
+        let reports: usize =
+            (0..10).map(|_| turn(&mut state, TermMode::SGR_MOUSE | TermMode::MOUSE_MOTION, 0.1).len()).sum();
+        assert_eq!(reports, 1);
+    }
+
+    #[test]
+    fn turning_back_does_not_have_to_undo_the_remainder() {
+        let mut state = TerminalViewState::default();
+        assert_eq!(scrolled(&mut state, 1, 0.3), 0);
+        assert_eq!(scrolled(&mut state, 4, -0.1), -1);
     }
 
     /// Shell tabs (no mouse mode): display scroll, exactly as before.
     #[test]
     fn no_mouse_mode_scrolls_display() {
-        let acts = wheel(TermMode::ALTERNATE_SCROLL, 3.0);
+        let acts = wheel(TermMode::ALTERNATE_SCROLL, 1.0);
         assert_eq!(acts.len(), 1);
         assert!(matches!(
             acts[0],
@@ -1975,9 +2012,12 @@ fn process_keyboard_event(
         // plain Ctrl+V a no-op-looking keystroke instead of a paste, which is
         // not how any terminal emulator behaves. Ctrl+V and Ctrl+Shift+V both
         // paste now.
-        egui::Event::Paste(text) => InputAction::BackendCall(
-            BackendCommand::Write(text.as_bytes().to_vec()),
-        ),
+        egui::Event::Paste(text) => InputAction::BackendCall(BackendCommand::Paste(text)),
+        // egui turns Ctrl+X and Shift+Delete into `Cut` and swallows the key.
+        egui::Event::Cut => {
+            let bytes: &[u8] = if modifiers.command { b"\x18" } else { b"\x1b[3;2~" };
+            InputAction::BackendCall(BackendCommand::Write(bytes.to_vec()))
+        },
         // pTerminal delta 7: Ctrl+C now copies when there is a selection and
         // interrupts (sends ^C, 0x03) when there isn't, matching common
         // terminal emulator behavior. Upstream gated copying on COMMAND|SHIFT
@@ -2026,12 +2066,35 @@ fn process_keyboard_event(
     }
 }
 
+/// Alt held without Ctrl. AltGr arrives as Ctrl+Alt and types characters.
+fn is_alt_only(modifiers: &Modifiers) -> bool {
+    modifiers.alt && !modifiers.ctrl && !modifiers.command
+}
+
+/// The character Alt+`key` sends after ESC. Taken from the key, not from the
+/// typed text, so Alt+P is Alt+P on a Thai layout too.
+fn alt_key_char(key: Key, shift: bool) -> Option<char> {
+    let mut name = key.name().chars();
+    let (Some(c), None) = (name.next(), name.next()) else {
+        return None;
+    };
+    match c {
+        'A'..='Z' if !shift => Some(c.to_ascii_lowercase()),
+        'A'..='Z' => Some(c),
+        '0'..='9' if !shift => Some(c),
+        _ => None,
+    }
+}
+
 fn process_text_event(
     text: &str,
     modifiers: Modifiers,
     backend: &TerminalBackend,
     bindings_layout: &BindingsLayout,
 ) -> InputAction {
+    if is_alt_only(&modifiers) {
+        return InputAction::BackendCall(BackendCommand::Write(format!("\x1b{text}").into_bytes()));
+    }
     if let Some(key) = Key::from_name(text) {
         if bindings_layout.get_action(
             InputKind::KeyCode(key),
@@ -2081,8 +2144,32 @@ fn process_keyboard_key(
         BindingAction::Esc(seq) => InputAction::BackendCall(
             BackendCommand::Write(seq.as_bytes().to_vec()),
         ),
+        BindingAction::Ignore if is_alt_only(&modifiers) => match alt_key_char(key, modifiers.shift) {
+            Some(c) => InputAction::BackendCall(BackendCommand::Write(format!("\x1b{c}").into_bytes())),
+            None => InputAction::Ignore,
+        },
         _ => InputAction::Ignore,
     }
+}
+
+/// Lines one wheel notch scrolls: the Windows mouse setting, which is
+/// `u32::MAX` for "one screen at a time".
+fn wheel_scroll_lines() -> f32 {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, out: *mut std::ffi::c_void, win_ini: u32) -> i32;
+        }
+        const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
+        let mut lines = 0u32;
+        // SAFETY: this action writes one `u32` through `out`.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+        if ok != 0 {
+            return lines.min(20) as f32;
+        }
+    }
+    3.0
 }
 
 /// pTerminal delta (conversation scrolling): upstream ALWAYS emitted a
@@ -2100,10 +2187,24 @@ fn process_mouse_wheel(
     font_size: f32,
     unit: MouseWheelUnit,
     delta: Vec2,
+    lines_per_notch: f32,
 ) -> Vec<InputAction> {
     // Positive = toward history (scroll up), matching `BackendCommand::Scroll`.
     let lines: i32 = match unit {
-        MouseWheelUnit::Line => (delta.y.signum() * delta.y.abs().ceil()) as i32,
+        // A touchpad sends small fractions of a notch; they add up instead of
+        // each rounding to a line. An app that asked for the mouse gets one
+        // report per whole notch and applies its own speed.
+        MouseWheelUnit::Line => {
+            let per_notch = if terminal_mode.intersects(TermMode::MOUSE_MODE) { 1.0 } else { lines_per_notch };
+            if state.wheel_carry * delta.y < 0.0 {
+                state.wheel_carry = 0.0;
+            }
+            state.wheel_carry += delta.y * per_notch;
+            // A tolerance, or ten tenths of a notch fall just short of one.
+            let lines = (state.wheel_carry + 1e-3 * delta.y.signum()).trunc();
+            state.wheel_carry -= lines;
+            lines as i32
+        },
         MouseWheelUnit::Point => {
             state.scroll_pixels -= delta.y;
             let l = (state.scroll_pixels / font_size).trunc();
@@ -2604,6 +2705,119 @@ mod shift_enter_event_path_tests {
             left.contains("XYZMARK"),
             "marker executed or vanished; row was {left:?}"
         );
+    }
+}
+
+/// What gestures send to the program, through real egui frames.
+#[cfg(test)]
+mod input_bytes_tests {
+    use super::*;
+    use crate::backend::settings::BackendSettings;
+
+    struct Rig {
+        ctx: egui::Context,
+        backend: TerminalBackend,
+    }
+
+    impl Rig {
+        /// A terminal whose child has gone quiet, one frame in (so focused).
+        fn new(id: u64) -> Self {
+            let ctx = egui::Context::default();
+            let backend = TerminalBackend::new(
+                id,
+                ctx.clone(),
+                std::sync::mpsc::channel().0,
+                BackendSettings {
+                    shell: if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.to_string(),
+                    args: vec![],
+                    working_directory: None,
+                    scrolling_history: 200,
+                    env: vec![],
+                },
+                Default::default(),
+            )
+            .expect("spawn the test shell");
+            let mut rig = Self { ctx, backend };
+            rig.frame(Modifiers::NONE, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            rig.backend.take_sent();
+            rig
+        }
+
+        fn frame(&mut self, modifiers: Modifiers, events: Vec<egui::Event>) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            let backend = &mut self.backend;
+            self.ctx.clone().run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let view = TerminalView::new(ui, backend).set_focus(true);
+                    ui.add(view);
+                });
+            })
+        }
+
+        fn sent_by(&mut self, modifiers: Modifiers, events: Vec<egui::Event>) -> String {
+            self.frame(modifiers, events);
+            self.backend.take_sent()
+        }
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn primary(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn alt_letters_reach_the_program_as_meta_on_any_layout() {
+        let mut rig = Rig::new(960);
+        let alt = Modifiers::ALT;
+        assert_eq!(rig.sent_by(alt, vec![press(Key::V, alt)]), "\x1bv");
+        // A Thai layout also reports the character that key types.
+        assert_eq!(rig.sent_by(alt, vec![press(Key::P, alt), egui::Event::Text("ย".into())]), "\x1bp");
+        assert_eq!(rig.sent_by(alt, vec![press(Key::Period, alt), egui::Event::Text(".".into())]), "\x1b.");
+        assert_eq!(rig.sent_by(Modifiers::NONE, vec![egui::Event::Text("ย".into())]), "ย");
+    }
+
+    #[test]
+    fn cut_shortcuts_reach_the_program_as_their_keys() {
+        let mut rig = Rig::new(961);
+        assert_eq!(rig.sent_by(Modifiers::COMMAND | Modifiers::CTRL, vec![egui::Event::Cut]), "\x18");
+        assert_eq!(rig.sent_by(Modifiers::SHIFT, vec![egui::Event::Cut]), "\x1b[3;2~");
+    }
+
+    #[test]
+    fn a_paste_is_framed_when_the_program_asked_for_it() {
+        let mut rig = Rig::new(962);
+        assert_eq!(rig.sent_by(Modifiers::NONE, vec![egui::Event::Paste("a\nb".into())]), "a\nb");
+        rig.backend.feed("\x1b[?2004h");
+        assert_eq!(
+            rig.sent_by(Modifiers::NONE, vec![egui::Event::Paste("a\nb".into())]),
+            "\x1b[200~a\nb\x1b[201~"
+        );
+    }
+
+    /// The autoscroll of a selection dragged past an edge used to type arrow
+    /// keys into full-screen apps.
+    #[test]
+    fn dragging_a_selection_past_the_edge_types_nothing() {
+        let mut rig = Rig::new(963);
+        rig.backend.feed("\x1b[?1049h\x1b[Hsome text to select");
+        let start = Pos2::new(100.0, 100.0);
+        let past = Pos2::new(100.0, 700.0);
+        rig.frame(Modifiers::NONE, vec![egui::Event::PointerMoved(start)]);
+        rig.frame(Modifiers::NONE, vec![primary(start, true)]);
+        for _ in 0..3 {
+            rig.frame(Modifiers::NONE, vec![egui::Event::PointerMoved(past)]);
+        }
+        assert!(rig.backend.has_selection(), "the drag must still select");
+        assert_eq!(rig.backend.take_sent(), "");
     }
 }
 

@@ -78,7 +78,7 @@
 //!    `process_input` gains a per-frame block (after the per-event loop, so
 //!    it also fires with no new events — i.e. while the pointer is held
 //!    still past the edge) that computes `autoscroll_lines(pointer_y,
-//!    rect_top, rect_bottom)`, issues `BackendCommand::Scroll` +
+//!    rect_top, rect_bottom)`, issues `BackendCommand::ScrollView` +
 //!    `BackendCommand::SelectUpdate` (y clamped to the edge) when non-zero,
 //!    and calls `request_repaint()` to keep the scroll going. Gated on
 //!    `layout.has_focus()` (the existing early-return at the top of
@@ -162,7 +162,7 @@ mod view;
 pub use tab_term::{SCROLLBACK_LINES, TabTerm};
 
 pub use backend::settings::BackendSettings;
-pub use backend::{BackendCommand, PtyEvent, TerminalBackend, TerminalMode};
+pub use backend::{encode_paste, BackendCommand, PtyEvent, TerminalBackend, TerminalMode};
 // pTerminal delta (background-tab size sync): `Size` crosses the vendored
 // boundary via `TabTerm::applied_size`/`resize_to`.
 pub use types::Size;
