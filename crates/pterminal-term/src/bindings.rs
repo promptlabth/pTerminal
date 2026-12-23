@@ -191,10 +191,10 @@ fn default_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
         Delete,       Modifiers::CTRL; BindingAction::Esc("\x1b[3;5~".into());
         PageUp,       Modifiers::CTRL; BindingAction::Esc("\x1b[5;5~".into());
         PageDown,     Modifiers::CTRL; BindingAction::Esc("\x1b[6;5~".into());
-        F1,           Modifiers::CTRL; BindingAction::Esc("\x1bO;5P".into());
-        F2,           Modifiers::CTRL; BindingAction::Esc("\x1bO;5Q".into());
-        F3,           Modifiers::CTRL; BindingAction::Esc("\x1bO;5R".into());
-        F4,           Modifiers::CTRL; BindingAction::Esc("\x1bO;5S".into());
+        F1,           Modifiers::CTRL; BindingAction::Esc("\x1b[1;5P".into());
+        F2,           Modifiers::CTRL; BindingAction::Esc("\x1b[1;5Q".into());
+        F3,           Modifiers::CTRL; BindingAction::Esc("\x1b[1;5R".into());
+        F4,           Modifiers::CTRL; BindingAction::Esc("\x1b[1;5S".into());
         F5,           Modifiers::CTRL; BindingAction::Esc("\x1b[15;5~".into());
         F6,           Modifiers::CTRL; BindingAction::Esc("\x1b[17;5~".into());
         F7,           Modifiers::CTRL; BindingAction::Esc("\x1b[18;5~".into());
@@ -223,7 +223,7 @@ fn default_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
         R,            Modifiers::CTRL; BindingAction::Char('\x12');
         S,            Modifiers::CTRL; BindingAction::Char('\x13');
         T,            Modifiers::CTRL; BindingAction::Char('\x14');
-        U,            Modifiers::CTRL; BindingAction::Char('\x51');
+        U,            Modifiers::CTRL; BindingAction::Char('\x15');
         V,            Modifiers::CTRL; BindingAction::Char('\x16');
         W,            Modifiers::CTRL; BindingAction::Char('\x17');
         X,            Modifiers::CTRL; BindingAction::Char('\x18');
@@ -233,6 +233,10 @@ fn default_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
         CloseBracket, Modifiers::CTRL; BindingAction::Char('\x1d');
         Backslash,    Modifiers::CTRL; BindingAction::Char('\x1c');
         Minus,        Modifiers::CTRL; BindingAction::Char('\x1f');
+        Slash,        Modifiers::CTRL; BindingAction::Char('\x1f');
+        Space,        Modifiers::CTRL; BindingAction::Char('\x00');
+        Enter,        Modifiers::CTRL; BindingAction::Char('\x0a');
+        Backspace,    Modifiers::CTRL; BindingAction::Char('\x08');
         // SHIFT
         Enter,      Modifiers::SHIFT; BindingAction::Char('\x0d');
         Backspace,  Modifiers::SHIFT; BindingAction::Char('\x7f');
@@ -247,9 +251,10 @@ fn default_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
         ArrowRight, Modifiers::SHIFT; BindingAction::Esc("\x1b[1;2C".into());
         // ALT
         Backspace,  Modifiers::ALT; BindingAction::Esc("\x1b\x7f".into());
+        Enter,      Modifiers::ALT; BindingAction::Esc("\x1b\x0d".into());
         End,        Modifiers::ALT; BindingAction::Esc("\x1b[1;3F".into());
         Home,       Modifiers::ALT; BindingAction::Esc("\x1b[1;3H".into());
-        Insert,     Modifiers::ALT; BindingAction::Esc("\x1b[3;2~".into());
+        Insert,     Modifiers::ALT; BindingAction::Esc("\x1b[2;3~".into());
         Delete,     Modifiers::ALT; BindingAction::Esc("\x1b[3;3~".into());
         PageUp,     Modifiers::ALT; BindingAction::Esc("\x1b[5;3~".into());
         PageDown,   Modifiers::ALT; BindingAction::Esc("\x1b[6;3~".into());
@@ -291,7 +296,7 @@ fn default_keyboard_bindings() -> Vec<(Binding<InputKind>, BindingAction)> {
         R,        Modifiers::SHIFT | Modifiers::CTRL; BindingAction::Char('\x12');
         S,        Modifiers::SHIFT | Modifiers::CTRL; BindingAction::Char('\x13');
         T,        Modifiers::SHIFT | Modifiers::CTRL; BindingAction::Char('\x14');
-        U,        Modifiers::SHIFT | Modifiers::CTRL; BindingAction::Char('\x51');
+        U,        Modifiers::SHIFT | Modifiers::CTRL; BindingAction::Char('\x15');
         V,        Modifiers::SHIFT | Modifiers::CTRL; BindingAction::Char('\x16');
         W,        Modifiers::SHIFT | Modifiers::CTRL; BindingAction::Char('\x17');
         X,        Modifiers::SHIFT | Modifiers::CTRL; BindingAction::Char('\x18');
@@ -350,6 +355,38 @@ mod tests {
     use crate::bindings::MouseBinding;
     use crate::TerminalMode;
     use egui::{Key, Modifiers, PointerButton};
+
+    fn sent(key: Key, modifiers: Modifiers) -> String {
+        match BindingsLayout::default().get_action(InputKind::KeyCode(key), modifiers, TerminalMode::empty()) {
+            BindingAction::Char(c) => c.to_string(),
+            BindingAction::Esc(s) => s,
+            other => panic!("{key:?} + {modifiers:?} sends nothing: {other:?}"),
+        }
+    }
+
+    /// Ctrl+letter is the letter's position in the alphabet, for every letter.
+    #[test]
+    fn ctrl_letters_send_their_control_code() {
+        for (code, name) in (1u8..=26).zip('A'..='Z') {
+            let key = Key::from_name(&name.to_string()).unwrap();
+            assert_eq!(sent(key, Modifiers::CTRL), char::from(code).to_string(), "Ctrl+{name}");
+            assert_eq!(
+                sent(key, Modifiers::CTRL | Modifiers::SHIFT),
+                char::from(code).to_string(),
+                "Ctrl+Shift+{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn modified_special_keys_use_the_xterm_encoding() {
+        assert_eq!(sent(Key::F1, Modifiers::CTRL), "\x1b[1;5P");
+        assert_eq!(sent(Key::F4, Modifiers::CTRL), "\x1b[1;5S");
+        assert_eq!(sent(Key::Insert, Modifiers::ALT), "\x1b[2;3~");
+        assert_eq!(sent(Key::Enter, Modifiers::ALT), "\x1b\r");
+        assert_eq!(sent(Key::Enter, Modifiers::CTRL), "\n");
+        assert_eq!(sent(Key::Backspace, Modifiers::CTRL), "\x08");
+    }
 
     #[test]
     fn add_new_custom_keyboard_binding() {

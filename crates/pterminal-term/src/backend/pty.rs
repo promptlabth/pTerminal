@@ -13,11 +13,13 @@
 //! Also owns the repaint policy for PTY output: how hard a terminal that
 //! is or isn't on screen is allowed to drive the app loop (delta 4).
 
+use crate::theme::TerminalTheme;
 use alacritty_terminal::event::{Event, EventListener, Notify, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::Term;
+use alacritty_terminal::term::{ClipboardType, Term};
 use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use std::borrow::Cow;
 use std::io::Result;
 use std::path::PathBuf;
@@ -52,6 +54,35 @@ impl EventListener for EventProxy {
 pub(super) fn event_channel() -> (EventProxy, mpsc::Receiver<Event>) {
     let (event_sender, event_receiver) = mpsc::channel();
     (EventProxy(event_sender), event_receiver)
+}
+
+/// The bytes answering a query the child sent the terminal (device
+/// attributes, cursor position, private modes, colours), or `None` for an
+/// event that asks nothing. A program left unanswered waits out its own
+/// timeout or guesses.
+fn query_reply(event: &Event, theme: &TerminalTheme) -> Option<Vec<u8>> {
+    match event {
+        Event::PtyWrite(text) => Some(text.clone().into_bytes()),
+        Event::ColorRequest(index, format) => {
+            // The cursor is drawn in the foreground colour (`view.rs`), and
+            // the theme table has no slot of its own for it.
+            let index = if *index == NamedColor::Cursor as usize {
+                NamedColor::Foreground as usize
+            } else {
+                *index
+            };
+            let color = if index == NamedColor::Foreground as usize {
+                Color::Named(NamedColor::Foreground)
+            } else if index == NamedColor::Background as usize {
+                Color::Named(NamedColor::Background)
+            } else {
+                Color::Indexed(u8::try_from(index).ok()?)
+            };
+            let c = theme.get_color(color);
+            Some(format(Rgb { r: c.r(), g: c.g(), b: c.b() }).into_bytes())
+        },
+        _ => None,
+    }
 }
 
 /// How the child is launched.
@@ -89,6 +120,9 @@ pub(super) fn pty_options(
 /// the event loop (and with it the child's PTY) down.
 pub(super) struct PtyTransport {
     notifier: Notifier,
+    /// Every byte sent to the child, for tests of what a gesture types.
+    #[cfg(test)]
+    sent: std::sync::Mutex<Vec<u8>>,
 }
 
 impl PtyTransport {
@@ -115,14 +149,29 @@ impl PtyTransport {
         let pty = tty::new(options, initial_size, id)?;
         let pty_event_loop = EventLoop::new(term, event_proxy, pty, false, false)?;
         let notifier = Notifier(pty_event_loop.channel());
+        let pty_event_loop_sender = pty_event_loop.channel();
         let _pty_event_loop_thread = pty_event_loop.spawn();
+        let replies = Notifier(pty_event_loop_sender);
         // pTerminal delta: upstream was `loop { if let Ok(event) = ..recv() { .. } }`,
         // which busy-spins forever once the channel closes, and panicked the thread
         // when the consumer went away. Both happen on every terminal close.
         let _pty_event_subscription = std::thread::Builder::new()
             .name(format!("pty_event_subscription_{}", id))
             .spawn(move || {
+                let theme = TerminalTheme::default();
                 while let Ok(event) = event_receiver.recv() {
+                    // Answered here, not in `TabTerm::poll`: a hidden tab is
+                    // polled only every `HIDDEN_REPAINT_INTERVAL`.
+                    if let Some(reply) = query_reply(&event, &theme) {
+                        replies.notify(reply);
+                        continue;
+                    }
+                    if let Event::ClipboardStore(ClipboardType::Clipboard, text) = event {
+                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                            let _ = clipboard.set_text(text);
+                        }
+                        continue;
+                    }
                     if pty_event_proxy_sender.send((id, event.clone())).is_err() {
                         break;
                     }
@@ -143,12 +192,24 @@ impl PtyTransport {
                     }
                 }
             })?;
-        Ok(Self { notifier })
+        Ok(Self {
+            notifier,
+            #[cfg(test)]
+            sent: Default::default(),
+        })
     }
 
     /// Bytes for the child's stdin.
     pub(super) fn write<I: Into<Cow<'static, [u8]>>>(&self, input: I) {
+        let input = input.into();
+        #[cfg(test)]
+        self.sent.lock().unwrap().extend_from_slice(&input);
         self.notifier.notify(input);
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_sent(&self) -> Vec<u8> {
+        std::mem::take(&mut self.sent.lock().unwrap())
     }
 
     /// Tells the child its window changed (SIGWINCH / ConPTY resize).
@@ -160,5 +221,41 @@ impl PtyTransport {
 impl Drop for PtyTransport {
     fn drop(&mut self) {
         let _ = self.notifier.0.send(Msg::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::term::{test::TermSize, Config};
+    use alacritty_terminal::vte::ansi::Processor;
+
+    /// What the terminal writes back when a program prints `query`.
+    fn answers(query: &str) -> String {
+        let (proxy, events) = event_channel();
+        let mut term = Term::new(Config::default(), &TermSize::new(80, 24), proxy);
+        Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new().advance(&mut term, query.as_bytes());
+        let theme = TerminalTheme::default();
+        let bytes: Vec<u8> = events.try_iter().filter_map(|e| query_reply(&e, &theme)).flatten().collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn queries_programs_send_are_answered() {
+        assert_eq!(answers("\x1b[c"), "\x1b[?6c");
+        assert_eq!(answers("ab\x1b[6n"), "\x1b[1;3R");
+        assert_eq!(answers("\x1b[?2004h\x1b[?2004$p"), "\x1b[?2004;1$y");
+    }
+
+    #[test]
+    fn colour_queries_report_the_colours_on_screen() {
+        assert_eq!(answers("\x1b]11;?\x07"), "\x1b]11;rgb:1a1a/1d1d/2121\x07");
+        assert_eq!(answers("\x1b]10;?\x07"), "\x1b]10;rgb:d8d8/d8d8/d8d8\x07");
+        assert_eq!(answers("\x1b]4;1;?\x07"), "\x1b]4;1;rgb:acac/4242/4242\x07");
+    }
+
+    #[test]
+    fn plain_output_is_not_answered() {
+        assert_eq!(answers("hello\r\n\x1b[31mred"), "");
     }
 }

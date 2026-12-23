@@ -405,7 +405,7 @@ pub fn claude_args(settings: &Path, prompt: &str, resume: Option<&str>, extra_ar
 pub fn codex_executable() -> anyhow::Result<PathBuf> {
     let paths = std::env::var_os("PATH").unwrap_or_default();
     find_codex(std::env::split_paths(&paths)).ok_or_else(|| anyhow::anyhow!(
-        "Codex CLI was not found. Install Codex CLI and put codex.exe or its npm installation on PATH, then restart pTerminal."
+        "Codex CLI was not found. Install Codex CLI and put codex.exe or its npm installation on PATH."
     ))
 }
 

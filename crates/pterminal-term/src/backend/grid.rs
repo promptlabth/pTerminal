@@ -19,7 +19,7 @@ use alacritty_terminal::term::{test::TermSize, Term, TermDamage, TermMode};
 // a `vte::ansi::Handler` trait method, normally invoked by the escape-code
 // parser as the child prints `\x1b[2J` etc.) so `BackendCommand::ClearScreen`
 // can call it directly. `ClearMode` is its argument type.
-use alacritty_terminal::vte::ansi::{ClearMode, Color, Handler};
+use alacritty_terminal::vte::ansi::{ClearMode, Color, CursorShape, Handler};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
@@ -135,11 +135,25 @@ pub struct RenderableContent {
     pub hovered_file: Option<PathBuf>,
     pub selectable_range: Option<SelectionRange>,
     pub cursor: Cell,
+    /// The shape the program asked for; `Hidden` while it hides the cursor.
+    pub cursor_shape: CursorShape,
+    /// Keyboard input goes elsewhere (a dialog, another window). Set by the
+    /// view every frame.
+    pub unfocused: bool,
     pub terminal_mode: TermMode,
     pub terminal_size: TerminalSize,
 }
 
 impl RenderableContent {
+    /// The cursor as drawn: an outline while typing would not land here.
+    pub fn drawn_cursor(&self) -> CursorShape {
+        match self.cursor_shape {
+            CursorShape::Hidden => CursorShape::Hidden,
+            _ if self.unfocused => CursorShape::HollowBlock,
+            shape => shape,
+        }
+    }
+
     /// Every visible cell with its buffer-space `Point`, in the order
     /// `Grid::display_iter` yields them: row by row from the top of the
     /// viewport, every column of every row (alacritty 0.25's
@@ -307,6 +321,8 @@ impl Default for RenderableContent {
             hovered_file: None,
             selectable_range: None,
             cursor: Cell::default(),
+            cursor_shape: CursorShape::default(),
+            unfocused: false,
             terminal_mode: TermMode::empty(),
             terminal_size: TerminalSize::default(),
         }
@@ -348,6 +364,8 @@ impl GridSnapshot {
             terminal_mode: *term.mode(),
             terminal_size,
             cursor: term.grid_mut().cursor_cell().clone(),
+            cursor_shape: CursorShape::default(),
+            unfocused: false,
             hovered_hyperlink: None,
             hovered_url: None,
             hovered_file: None,
@@ -423,6 +441,11 @@ impl GridSnapshot {
         self.content.cursor_point = grid.cursor.point;
         self.content.selectable_range = selectable_range;
         self.content.terminal_mode = *terminal.mode();
+        self.content.cursor_shape = if terminal.mode().contains(TermMode::SHOW_CURSOR) {
+            terminal.cursor_style().shape
+        } else {
+            CursorShape::Hidden
+        };
         self.content.terminal_size = size;
     }
 

@@ -336,7 +336,12 @@ Shell and agent tabs share the same terminal widget, with these interactions on 
 whatever the running program itself does with your input:
 
 - **Paste** — `Ctrl+V` and `Ctrl+Shift+V` both paste the OS clipboard's text straight into
-  the terminal at the cursor. Neither combination sends an Enter for you.
+  the terminal at the cursor. Neither combination sends an Enter for you. Programs that ask
+  for bracketed paste get the text as one edit, and control characters in it are dropped.
+- **Alt + letter or digit** reaches the program as Meta (`Alt+V` pastes an image in Claude
+  Code), whatever the keyboard layout. `Alt+Enter`, `Ctrl+Enter` and `Ctrl+X` are sent too.
+- **Mouse wheel** — follows the Windows "lines to scroll" setting; touchpads scroll smoothly
+  in proportion. Programs that handle the mouse themselves get one step per wheel notch.
 - **Copy vs. interrupt** — `Ctrl+C` copies the current selection to the OS clipboard when
   there is one; with no selection, it sends an interrupt (`^C`) to the running process, same
   as a plain terminal. `Ctrl+Shift+C` copies the selection when there is one and never sends
@@ -346,6 +351,12 @@ whatever the running program itself does with your input:
   bottom edge scrolls the view toward the pointer and keeps extending the selection,
   including while the pointer is held still past the edge. Releasing the mouse button while
   still past the edge stops the scrolling cleanly instead of letting it run away.
+- **Links** — hold `Ctrl` to underline the link under the pointer, `Ctrl+click` to open it.
+  URLs and links a program declares itself (OSC 8) open in your browser; paths of existing
+  files (`src/app.rs:12:5`, `app/[id]/page.tsx`, quoted paths with spaces) open in an editor
+  tab. Network paths (`\\host\share`) are never followed.
+- **Input methods** — Chinese, Japanese and Korean input methods work; the text being
+  composed is shown at the cursor.
 - **Right-click menu** — right-click anywhere in the terminal for **Copy** (greyed out when
   nothing is selected), **Paste**, **Select All**, and **Clear** (empties both the visible
   screen and the scrollback history). Multi-line selections and Select All copy with real

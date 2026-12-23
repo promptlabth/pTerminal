@@ -63,7 +63,14 @@ pub type PtyEvent = Event;
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     Write(Vec<u8>),
+    /// Text from outside the terminal (clipboard, dropped files), framed as a
+    /// paste when the program asked for that — see [`encode_paste`].
+    Paste(String),
+    /// A wheel notch: moves the viewport, or becomes arrow keys in a
+    /// full-screen app that scrolls that way.
     Scroll(i32),
+    /// Moves the viewport over the scrollback and never reaches the program.
+    ScrollView(i32),
     Resize(Size, Size),
     SelectStart(SelectionType, f32, f32),
     SelectUpdate(f32, f32),
@@ -73,6 +80,22 @@ pub enum BackendCommand {
     ClearScreen,
     ProcessLink(LinkAction, Point),
     MouseReport(MouseButton, Modifiers, Point, bool),
+}
+
+/// The bytes a paste writes to the child.
+///
+/// Control characters are dropped, keeping tab and line breaks: text copied
+/// from a web page or printed by an agent must not press keys, and without an
+/// ESC it cannot end the bracketed paste early either. With `bracketed` the
+/// text is framed so the program inserts it as one edit instead of reading
+/// each line break as Enter.
+pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    let mut clean = text.replace("\r\n", "\n");
+    clean.retain(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'));
+    if bracketed {
+        clean = format!("\x1b[200~{clean}\x1b[201~");
+    }
+    clean.into_bytes()
 }
 
 pub struct TerminalBackend {
@@ -141,6 +164,21 @@ impl TerminalBackend {
         })
     }
 
+    /// What has been sent to the child since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_sent(&self) -> String {
+        String::from_utf8(self.pty.take_sent()).unwrap()
+    }
+
+    /// Feeds `output` to the grid as if the child had printed it.
+    #[cfg(test)]
+    pub(crate) fn feed(&mut self, output: &str) {
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+        Processor::<StdSyncHandler>::new().advance(&mut *self.term.lock(), output.as_bytes());
+        self.mark_dirty();
+        self.sync();
+    }
+
     /// pTerminal perf delta: the synced snapshot together with the row shape
     /// cache the view paints it through — two disjoint borrows the view
     /// cannot take through separate method calls.
@@ -174,8 +212,15 @@ impl TerminalBackend {
                 self.pty.write(input);
                 term.scroll_display(Scroll::Bottom);
             },
+            BackendCommand::Paste(text) => {
+                self.pty.write(encode_paste(&text, term.mode().contains(TermMode::BRACKETED_PASTE)));
+                term.scroll_display(Scroll::Bottom);
+            },
             BackendCommand::Scroll(delta) => {
                 self.scroll(&mut term, delta);
+            },
+            BackendCommand::ScrollView(delta) => {
+                term.scroll_display(Scroll::Delta(delta));
             },
             BackendCommand::Resize(layout_size, font_size) => {
                 self.resize(&mut term, layout_size, font_size);
@@ -240,6 +285,11 @@ impl TerminalBackend {
             self.snapshot.refresh(&mut terminal, self.size);
         }
         self.last_content()
+    }
+
+    /// Tells the painter whether keyboard input goes to this terminal.
+    pub(crate) fn set_focused(&mut self, focused: bool) {
+        self.snapshot.content_mut().unfocused = !focused;
     }
 
     pub fn last_content(&self) -> &RenderableContent {
@@ -324,6 +374,8 @@ impl TerminalBackend {
                 c.hovered_file = None;
             },
             LinkAction::Open => {
+                // Output may have moved the text since the last hover.
+                self.process_link_action(terminal, LinkAction::Hover, point);
                 let c = self.snapshot.content();
                 if let Some(url) = &c.hovered_url {
                     links::open_url(url);
@@ -505,6 +557,15 @@ mod tests {
                 last = now;
             }
         }
+    }
+
+    #[test]
+    fn a_paste_is_framed_only_when_asked_and_carries_no_control_keys() {
+        let sent = |text, bracketed| String::from_utf8(encode_paste(text, bracketed)).unwrap();
+        assert_eq!(sent("a\r\nb\tก", true), "\x1b[200~a\nb\tก\x1b[201~");
+        assert_eq!(sent("a\r\nb", false), "a\nb");
+        assert_eq!(sent("x\x1b[201~\rrm -rf\x03", true), "\x1b[200~x[201~\rrm -rf\x1b[201~");
+        assert_eq!(sent("x\u{9b}201~\x1b\x03", false), "x201~");
     }
 
     #[test]
