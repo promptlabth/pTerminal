@@ -356,3 +356,54 @@ impl From<WindowSize> for COORD {
         COORD { X: columns as i16, Y: lines as i16 }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tty::Shell;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+    fn size(num_lines: u16, num_cols: u16) -> WindowSize {
+        WindowSize { num_lines, num_cols, cell_width: 8, cell_height: 16 }
+    }
+
+    fn cmd(args: &[&str]) -> Options {
+        Options {
+            shell: Some(Shell::new("cmd.exe".into(), args.iter().map(|a| a.to_string()).collect())),
+            ..Options::default()
+        }
+    }
+
+    fn handle_count() -> u32 {
+        let mut n = 0;
+        assert_ne!(unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }, 0);
+        n
+    }
+
+    /// Closing a terminal gives back every handle opening it took: the
+    /// console-side pipe ends and the child's process and thread handles.
+    #[test]
+    fn a_closed_terminal_leaks_no_handles() {
+        const ROUNDS: u32 = 30;
+        // The first terminal loads DLLs and starts the wait-thread pool.
+        drop(new(&cmd(&["/c", "exit"]), size(24, 80)).unwrap());
+        let before = handle_count();
+        for _ in 0..ROUNDS {
+            drop(new(&cmd(&["/c", "exit"]), size(24, 80)).unwrap());
+        }
+        // Reader and writer threads wind down asynchronously.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut after = handle_count();
+        while after >= before + ROUNDS && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            after = handle_count();
+        }
+        eprintln!("handles before {before}, after {ROUNDS} terminals {after}");
+        assert!(after < before + ROUNDS, "{before} handles grew to {after}");
+    }
+
+    #[test]
+    fn a_console_that_cannot_be_created_is_an_error_not_a_panic() {
+        assert!(new(&cmd(&["/c", "exit"]), size(0, 0)).is_err());
+    }
+}

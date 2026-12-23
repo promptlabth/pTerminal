@@ -507,6 +507,27 @@ mod tests {
         }
     }
 
+    /// A terminal must answer the queries programs send it. The child here is
+    /// PowerShell reading its own console input, so the reply is observed
+    /// where a real program would read it.
+    ///
+    /// Also the time-to-first-output measurement: ConPTY itself queries the
+    /// terminal at startup and may hold the child back until it is answered.
+    #[cfg(windows)]
+    #[test]
+    fn first_output_does_not_wait_for_an_unanswered_query() {
+        let mut worst = Duration::ZERO;
+        for id in 0..5 {
+            let t = Instant::now();
+            let mut backend = spawn_backend(920 + id);
+            assert!(grid_contains(&mut backend, ">"), "no prompt");
+            let took = t.elapsed();
+            eprintln!("spawn to first prompt: {took:?} (bundled ConPTY: {})", alacritty_terminal::tty::using_conpty_dll());
+            worst = worst.max(took);
+        }
+        assert!(worst < Duration::from_millis(2500), "slowest spawn took {worst:?}");
+    }
+
     #[test]
     fn select_all_covers_scrolled_off_history_and_clear_screen_empties_it() {
         let mut backend = spawn_backend(910);
