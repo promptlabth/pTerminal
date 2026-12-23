@@ -2,7 +2,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point as TerminalGridPoint;
 use alacritty_terminal::term::cell;
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use egui::epaint::RectShape;
 use egui::{CornerRadius, Key};
 use egui::Modifiers;
@@ -375,17 +375,13 @@ fn run_geometry(
 /// the other's swapped pair paint identically, so they genuinely do belong
 /// in one run, and nothing downstream can tell the difference.
 ///
-/// ITALIC, UNDERLINE and STRIKEOUT are deliberately absent: this renderer
-/// never reads them (there is one `FontId` for the whole grid and no
-/// underline/strikeout drawing outside the hyperlink hover), so breaking a
-/// run on them would fragment runs without changing a single pixel.
-///
-/// BOLD *is* folded in, though not on purpose. `Flags::DIM_BOLD` is a
-/// COMPOUND mask (`DIM | BOLD`) in alacritty, so the renderer's
-/// `intersects(DIM | DIM_BOLD)` dim test also fires on a plain-bold cell and
-/// multiplies its foreground by 0.7 — bold text renders DIMMER here, not
-/// brighter. That predates this change; it is reproduced verbatim rather
-/// than quietly corrected, since fixing it is a visible change of its own.
+/// ITALIC is deliberately absent: this renderer never reads it (there is one
+/// `FontId` for the whole grid), so breaking a run on it would fragment runs
+/// without changing a single pixel.
+/// Flags drawn as shapes of their own, on top of the colours.
+const STYLE_FLAGS: cell::Flags =
+    cell::Flags::BOLD.union(cell::Flags::ALL_UNDERLINES).union(cell::Flags::STRIKEOUT);
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct RunCell {
     column: usize,
@@ -394,6 +390,8 @@ struct RunCell {
     bg: egui::Color32,
     /// A hovered-hyperlink underline segment is drawn beneath this cell.
     underline: bool,
+    /// The flags in [`STYLE_FLAGS`] this cell carries.
+    style: cell::Flags,
     /// False ⇒ this cell must be drawn by the per-cell path. See
     /// [`cell_is_runnable`].
     runnable: bool,
@@ -403,8 +401,8 @@ struct RunCell {
 /// neighbours. Everything excluded here keeps the exact per-cell code it had
 /// before coalescing existed:
 ///
-/// * the cursor cell — it paints an extra rect and, in `APP_CURSOR` mode,
-///   swaps fg/bg for its glyph only;
+/// * the cursor cell — it paints the cursor, and under a block its glyph
+///   takes the background colour;
 /// * cells carrying zero-width combining marks — the Thai mark-lifting logic
 ///   (`thai_mark_stack_slots`) appends marks to the cell's own string and
 ///   pen-positions lifted ones off the base glyph's advance; none of that
@@ -445,11 +443,15 @@ fn run_cell(
 ) -> RunCell {
     let mut fg = raw_fg;
     let mut bg = raw_bg;
-    if flags.intersects(cell::Flags::DIM | cell::Flags::DIM_BOLD) {
+    // Not `DIM_BOLD`: that is `DIM | BOLD`, and would dim plain bold text.
+    if flags.contains(cell::Flags::DIM) {
         fg = fg.linear_multiply(0.7);
     }
     if flags.contains(cell::Flags::INVERSE) || is_selected {
         std::mem::swap(&mut fg, &mut bg);
+    }
+    if flags.contains(cell::Flags::HIDDEN) {
+        fg = bg;
     }
     RunCell {
         column: point.column.0,
@@ -457,6 +459,7 @@ fn run_cell(
         fg,
         bg,
         underline: is_hyperlink,
+        style: flags.intersection(STYLE_FLAGS),
         // A TRANSLUCENT background cannot be coalesced, and the reason is
         // subtle enough to be worth spelling out. `linear_multiply` scales
         // premultiplied alpha along with the colour channels, so DIM does not
@@ -494,6 +497,7 @@ fn joins_run(prev: &RunCell, next: &RunCell) -> bool {
         && next.fg == prev.fg
         && next.bg == prev.bg
         && next.underline == prev.underline
+        && next.style == prev.style
 }
 
 /// pTerminal perf delta: how many shapes the last rendered frame emitted,
@@ -530,6 +534,54 @@ pub(crate) mod shape_stats {
             );
         }
     }
+}
+
+/// Draws the underline and strikeout of `style` across `span` points from
+/// `x`. Curly, dotted and dashed underlines are drawn as a plain one.
+fn paint_decorations(
+    style: cell::Flags,
+    x: f32,
+    y: f32,
+    span: f32,
+    cell_height: f32,
+    fg: egui::Color32,
+    pixels_per_point: f32,
+    shapes: &mut Vec<Shape>,
+) {
+    let px = 1.0 / pixels_per_point;
+    let width = px * (cell_height * pixels_per_point / 16.0).round().max(1.0);
+    let mut line = |bottom: f32| {
+        let y = ((bottom - width) * pixels_per_point).round() * px + width / 2.0;
+        shapes.push(Shape::LineSegment {
+            points: [Pos2::new(x, y), Pos2::new(x + span, y)],
+            stroke: Stroke::new(width, fg).into(),
+        });
+    };
+    if style.intersects(cell::Flags::ALL_UNDERLINES) {
+        line(y + cell_height);
+    }
+    if style.contains(cell::Flags::DOUBLE_UNDERLINE) {
+        line(y + cell_height - 2.0 * width);
+    }
+    if style.contains(cell::Flags::STRIKEOUT) {
+        line(y + cell_height * 0.58);
+    }
+}
+
+/// Emboldens the text shapes from `from` on by drawing each again one stroke
+/// to the right. The bundled font has no bold face.
+fn embolden(shapes: &mut Vec<Shape>, from: usize, font_size: f32, pixels_per_point: f32) {
+    let dx = (font_size * pixels_per_point * 0.04).round().max(1.0) / pixels_per_point;
+    let doubled: Vec<Shape> = shapes[from..]
+        .iter()
+        .filter(|s| matches!(s, Shape::Text(_)))
+        .map(|s| {
+            let mut s = s.clone();
+            s.translate(Vec2::new(dx, 0.0));
+            s
+        })
+        .collect();
+    shapes.extend(doubled);
 }
 
 /// pTerminal perf delta: the per-frame constants a coalesced run needs, so
@@ -627,6 +679,9 @@ impl RunPainter<'_> {
             });
         }
 
+        let ppp = self.fonts.pixels_per_point();
+        paint_decorations(first.style, x0, y, span, self.cell_height, first.fg, ppp, shapes);
+
         // Blanks carry no ink and the per-cell path skipped them outright, so
         // trimming the run down to its real glyphs changes nothing on screen
         // — but it keeps whole runs of indentation and right-padding out of
@@ -645,6 +700,7 @@ impl RunPainter<'_> {
             first.fg,
             self.geom.letter_spacing,
         ));
+        let from = shapes.len();
         shapes.push(Shape::galley(
             Pos2::new(
                 x0 + self.cell_width * lead as f32 + self.geom.origin_dx,
@@ -653,6 +709,9 @@ impl RunPainter<'_> {
             galley,
             first.fg,
         ));
+        if first.style.contains(cell::Flags::BOLD) {
+            embolden(shapes, from, self.font_id.size, ppp);
+        }
     }
 }
 
@@ -804,7 +863,10 @@ fn emit_grid_shapes_cached(
         let mut key = Fx::new();
         key.add(content.row_version(row));
         if content.cursor_point.line.0 == line {
-            key.add(1).add(content.cursor_point.column.0 as u64).add(cursor_color);
+            key.add(1)
+                .add(content.cursor_point.column.0 as u64)
+                .add(cursor_color)
+                .add(content.drawn_cursor() as u64);
         }
         if let Some(sel) = &content.selectable_range {
             if sel.start.line.0 <= line && line <= sel.end.line.0 {
@@ -864,8 +926,7 @@ fn emit_cells_shapes<'c>(
 ) {
     let cell_height = content.terminal_size.cell_height as f32;
     let cell_width = content.terminal_size.cell_width as f32;
-    let is_app_cursor_mode =
-        content.terminal_mode.contains(TermMode::APP_CURSOR);
+    let cursor_shape = content.drawn_cursor();
     let display_offset = content.display_offset as i32;
 
     let run_painter = geom.map(|geom| RunPainter {
@@ -900,7 +961,7 @@ fn emit_cells_shapes<'c>(
             continue;
         }
 
-        let is_cursor = content.cursor_point == *point;
+        let is_cursor = cursor_shape != CursorShape::Hidden && content.cursor_point == *point;
         let is_selected =
             content.selectable_range.is_some_and(|r| r.contains(*point));
         let is_hovered_hyperling =
@@ -980,22 +1041,32 @@ fn emit_cells_shapes<'c>(
         // Handle cursor rendering
         if is_cursor {
             let cursor_color = theme.get_color(content.cursor.fg);
-            shapes.push(Shape::Rect(RectShape::filled(
-                Rect::from_min_size(
-                    Pos2::new(x, y),
-                    Vec2::new(cell_width, cell_height),
-                ),
-                CornerRadius::default(),
-                cursor_color,
-            )));
+            let cell = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_width, cell_height));
+            let line = (cell_height / 10.0).round().max(1.0);
+            let mut fill = |rect| shapes.push(Shape::Rect(RectShape::filled(rect, CornerRadius::ZERO, cursor_color)));
+            match cursor_shape {
+                CursorShape::Block => {
+                    fill(cell);
+                    if bg != cursor_color {
+                        fg = bg;
+                    }
+                },
+                CursorShape::Beam => fill(cell.with_max_x(x + line)),
+                CursorShape::Underline => fill(cell.with_min_y(y + cell_height - line)),
+                CursorShape::HollowBlock => shapes.push(Shape::rect_stroke(
+                    cell,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, cursor_color),
+                    egui::StrokeKind::Inside,
+                )),
+                CursorShape::Hidden => {},
+            }
         }
+
+        paint_decorations(rc.style, x, y, cell_width, cell_height, fg, fonts.pixels_per_point(), shapes);
 
         // Draw text content
         if cell.c != ' ' && cell.c != '\t' {
-            if is_cursor && is_app_cursor_mode {
-                // Was `swap(&mut fg, &mut bg)`; only `fg` is read below.
-                fg = bg;
-            }
             // Box drawing, blocks and braille are drawn as geometry so they
             // tile seamlessly (`crate::sprite`); everything else is text.
             let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_width, cell_height));
@@ -1012,6 +1083,7 @@ fn emit_cells_shapes<'c>(
                 shapes.push(shape);
                 continue;
             }
+            let from = shapes.len();
             paint_cell_text(
                 fonts,
                 font_id,
@@ -1023,6 +1095,9 @@ fn emit_cells_shapes<'c>(
                 fg,
                 shapes,
             );
+            if rc.style.contains(cell::Flags::BOLD) {
+                embolden(shapes, from, font_id.size, fonts.pixels_per_point());
+            }
         }
     }
 
@@ -1211,6 +1286,13 @@ pub struct TerminalViewState {
     // rest of this gesture belongs to us and no longer to the app.
     mouse_mode_selecting: bool,
     scroll_pixels: f32,
+    /// The part of a line the wheel has turned but not yet scrolled.
+    wheel_carry: f32,
+    /// Text an input method is still composing, shown at the cursor and not
+    /// yet sent.
+    preedit: String,
+    /// Whether Ctrl, which makes links clickable, was held last frame.
+    link_keys: bool,
     current_mouse_position_on_grid: TerminalGridPoint,
 }
 
@@ -1421,6 +1503,7 @@ impl<'a> TerminalView<'a> {
         // so typing silently stopped whenever the mouse left the terminal rect.
         // Keyboard input now follows focus; mouse input still needs the pointer.
         if !layout.has_focus() {
+            state.preedit.clear();
             return self;
         }
 
@@ -1436,9 +1519,8 @@ impl<'a> TerminalView<'a> {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.backend.process_command(BackendCommand::Write(
-                dropped_paths_payload(&dropped).into_bytes(),
-            ));
+            self.backend
+                .process_command(BackendCommand::Paste(dropped_paths_payload(&dropped)));
         }
 
         let pointer_inside = layout.contains_pointer();
@@ -1456,6 +1538,8 @@ impl<'a> TerminalView<'a> {
                         egui::Event::Text(_)
                             | egui::Event::Key { .. }
                             | egui::Event::Copy
+                            | egui::Event::Cut
+                            | egui::Event::Ime(_)
                             | egui::Event::Paste(_)
                             | egui::Event::MouseWheel { .. }
                             | egui::Event::PointerButton { .. }
@@ -1474,7 +1558,29 @@ impl<'a> TerminalView<'a> {
             state.scrollbar_dragging = false;
         }
 
+        // Alt+letter/digit is sent from the `Key` event (see `alt_key_char`);
+        // the layout's text for the same press must not follow it.
+        let mut alt_key_sent = false;
         for event in events {
+            if let egui::Event::Ime(ime) = event {
+                state.preedit = match ime {
+                    egui::ImeEvent::Preedit(text) => text,
+                    egui::ImeEvent::Commit(text) => {
+                        self.backend.process_command(BackendCommand::Write(text.into_bytes()));
+                        String::new()
+                    },
+                    egui::ImeEvent::Enabled | egui::ImeEvent::Disabled => String::new(),
+                };
+                continue;
+            }
+            // While composing, keys steer the input method: its Enter must not
+            // also submit the line.
+            if !state.preedit.is_empty() && matches!(event, egui::Event::Key { .. } | egui::Event::Text(_)) {
+                continue;
+            }
+            if let egui::Event::Key { key, pressed: true, modifiers, .. } = &event {
+                alt_key_sent = is_alt_only(modifiers) && alt_key_char(*key, modifiers.shift).is_some();
+            }
             // pTerminal delta (scrollbar): clicks/drags on the right-edge
             // bar retarget the viewport and must NOT start a selection or
             // reach the app as mouse reports. Active only while real
@@ -1590,9 +1696,11 @@ impl<'a> TerminalView<'a> {
             let mut input_actions = vec![];
 
             match event {
+                egui::Event::Text(_) if is_alt_only(&modifiers) && alt_key_sent => {},
                 egui::Event::Text(_)
                 | egui::Event::Key { .. }
                 | egui::Event::Copy
+                | egui::Event::Cut
                 | egui::Event::Paste(_) => {
                     input_actions.push(process_keyboard_event(
                         event,
@@ -1612,6 +1720,7 @@ impl<'a> TerminalView<'a> {
                         self.font.font_type().size,
                         unit,
                         delta,
+                        wheel_scroll_lines(),
                     )
                 },
                 egui::Event::PointerButton {
@@ -1630,12 +1739,12 @@ impl<'a> TerminalView<'a> {
                     &modifiers,
                     pressed,
                 )),
-                egui::Event::PointerMoved(pos) if pointer_inside => {
+                egui::Event::PointerMoved(pos) if pointer_inside || state.is_selecting => {
                     input_actions = process_mouse_move(
                         state,
                         layout,
                         self.backend,
-                        pos,
+                        layout.rect.clamp(pos),
                         &modifiers,
                     )
                 },
@@ -1653,6 +1762,17 @@ impl<'a> TerminalView<'a> {
                     InputAction::Ignore => {},
                 }
             }
+        }
+
+        // Pressing Ctrl over a link underlines it without moving the mouse.
+        let link_keys = modifiers.command_only();
+        if link_keys != state.link_keys {
+            state.link_keys = link_keys;
+            let action = if link_keys && pointer_inside { LinkAction::Hover } else { LinkAction::Clear };
+            self.backend.process_command(BackendCommand::ProcessLink(
+                action,
+                state.current_mouse_position_on_grid,
+            ));
         }
 
         // pTerminal delta 8: auto-scroll while drag-selecting past the top or
@@ -1707,16 +1827,18 @@ impl<'a> TerminalView<'a> {
                 if lines != 0 {
                     // `autoscroll_lines` is positive below the bottom edge
                     // (matching the pointer's downward direction) and
-                    // negative above the top edge. `BackendCommand::Scroll`
+                    // negative above the top edge. `BackendCommand::ScrollView`
                     // follows alacritty's grid semantics instead, where a
                     // positive delta *increases* `display_offset` (scrolls
                     // toward the top/older scrollback) and a negative delta
                     // decreases it (toward the bottom/newest output) — see
                     // `Grid::scroll_display` and `process_mouse_wheel` above.
                     // Dragging below the bottom must scroll toward the
-                    // newest lines, so the sign is flipped here.
+                    // newest lines, so the sign is flipped here. Never
+                    // `Scroll`: in a full-screen app that types arrow keys
+                    // into it for as long as the drag is held.
                     self.backend
-                        .process_command(BackendCommand::Scroll(-lines));
+                        .process_command(BackendCommand::ScrollView(-lines));
 
                     let clamped_y =
                         pos.y.clamp(layout.rect.top(), layout.rect.bottom());
@@ -1744,6 +1866,7 @@ impl<'a> TerminalView<'a> {
         // computed against this frame's snapshot, then re-borrow the
         // content immutably for the render loop.
         self.backend.sync();
+        self.backend.set_focused(self.has_focus && layout.ctx.input(|i| i.focused));
         let ghost = self.ghost(state);
         let (content, row_cache) = self.backend.content_and_row_cache();
         let layout_min = layout.rect.min;
@@ -1819,6 +1942,36 @@ impl<'a> TerminalView<'a> {
                     egui::Color32::from_gray(115),
                 ));
             }
+        }
+
+        // Tells the OS that this widget takes text, so input methods work here,
+        // and where to open their candidate window.
+        let cursor_line = content.cursor_point.line.0 + content.display_offset as i32;
+        let cursor_cell = Rect::from_min_size(
+            layout_min
+                + Vec2::new(
+                    cell_width * content.cursor_point.column.0 as f32,
+                    cell_height * cursor_line as f32,
+                ),
+            Vec2::new(cell_width, cell_height),
+        );
+        if layout.has_focus() {
+            layout.ctx.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput { rect: cursor_cell, cursor_rect: cursor_cell });
+            });
+        }
+        if !state.preedit.is_empty() {
+            let fg = self.theme.get_color(Color::Named(NamedColor::Foreground));
+            let galley = fonts.layout_no_wrap(state.preedit.clone(), self.font.font_type(), fg);
+            let size = Vec2::new(galley.size().x, cell_height);
+            let x = cursor_cell.min.x.min(layout_max.x - size.x).max(layout_min.x);
+            let rect = Rect::from_min_size(Pos2::new(x, cursor_cell.min.y), size);
+            shapes.push(Shape::Rect(RectShape::filled(rect, CornerRadius::ZERO, global_bg)));
+            shapes.push(Shape::galley(rect.min, galley, fg));
+            shapes.push(Shape::line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                Stroke::new(1.0, fg),
+            ));
         }
 
         // pTerminal delta (scrollbar): slim right-edge scrollback indicator,
@@ -1901,21 +2054,45 @@ mod wheel_action_tests {
     use super::*;
 
     fn wheel(mode: TermMode, dy: f32) -> Vec<InputAction> {
+        turn(&mut TerminalViewState::default(), mode, dy)
+    }
+
+    fn turn(state: &mut TerminalViewState, mode: TermMode, dy: f32) -> Vec<InputAction> {
+        process_mouse_wheel(state, mode, Modifiers::NONE, 14.0, MouseWheelUnit::Line, Vec2::new(0.0, dy), 3.0)
+    }
+
+    /// Lines scrolled by `n` wheel events of `dy` notches each.
+    fn scrolled(state: &mut TerminalViewState, n: usize, dy: f32) -> i32 {
+        (0..n)
+            .flat_map(|_| turn(state, TermMode::empty(), dy))
+            .map(|a| match a {
+                InputAction::BackendCall(BackendCommand::Scroll(l)) => l,
+                other => panic!("{other:?}"),
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_touchpad_scrolls_as_far_as_the_same_turn_of_a_wheel() {
         let mut state = TerminalViewState::default();
-        process_mouse_wheel(
-            &mut state,
-            mode,
-            Modifiers::NONE,
-            14.0,
-            MouseWheelUnit::Line,
-            Vec2::new(0.0, dy),
-        )
+        assert_eq!(scrolled(&mut state, 10, 0.1), 3);
+        assert_eq!(scrolled(&mut state, 1, -1.0), -3);
+        let reports: usize =
+            (0..10).map(|_| turn(&mut state, TermMode::SGR_MOUSE | TermMode::MOUSE_MOTION, 0.1).len()).sum();
+        assert_eq!(reports, 1);
+    }
+
+    #[test]
+    fn turning_back_does_not_have_to_undo_the_remainder() {
+        let mut state = TerminalViewState::default();
+        assert_eq!(scrolled(&mut state, 1, 0.3), 0);
+        assert_eq!(scrolled(&mut state, 4, -0.1), -1);
     }
 
     /// Shell tabs (no mouse mode): display scroll, exactly as before.
     #[test]
     fn no_mouse_mode_scrolls_display() {
-        let acts = wheel(TermMode::ALTERNATE_SCROLL, 3.0);
+        let acts = wheel(TermMode::ALTERNATE_SCROLL, 1.0);
         assert_eq!(acts.len(), 1);
         assert!(matches!(
             acts[0],
@@ -1975,9 +2152,12 @@ fn process_keyboard_event(
         // plain Ctrl+V a no-op-looking keystroke instead of a paste, which is
         // not how any terminal emulator behaves. Ctrl+V and Ctrl+Shift+V both
         // paste now.
-        egui::Event::Paste(text) => InputAction::BackendCall(
-            BackendCommand::Write(text.as_bytes().to_vec()),
-        ),
+        egui::Event::Paste(text) => InputAction::BackendCall(BackendCommand::Paste(text)),
+        // egui turns Ctrl+X and Shift+Delete into `Cut` and swallows the key.
+        egui::Event::Cut => {
+            let bytes: &[u8] = if modifiers.command { b"\x18" } else { b"\x1b[3;2~" };
+            InputAction::BackendCall(BackendCommand::Write(bytes.to_vec()))
+        },
         // pTerminal delta 7: Ctrl+C now copies when there is a selection and
         // interrupts (sends ^C, 0x03) when there isn't, matching common
         // terminal emulator behavior. Upstream gated copying on COMMAND|SHIFT
@@ -2026,12 +2206,35 @@ fn process_keyboard_event(
     }
 }
 
+/// Alt held without Ctrl. AltGr arrives as Ctrl+Alt and types characters.
+fn is_alt_only(modifiers: &Modifiers) -> bool {
+    modifiers.alt && !modifiers.ctrl && !modifiers.command
+}
+
+/// The character Alt+`key` sends after ESC. Taken from the key, not from the
+/// typed text, so Alt+P is Alt+P on a Thai layout too.
+fn alt_key_char(key: Key, shift: bool) -> Option<char> {
+    let mut name = key.name().chars();
+    let (Some(c), None) = (name.next(), name.next()) else {
+        return None;
+    };
+    match c {
+        'A'..='Z' if !shift => Some(c.to_ascii_lowercase()),
+        'A'..='Z' => Some(c),
+        '0'..='9' if !shift => Some(c),
+        _ => None,
+    }
+}
+
 fn process_text_event(
     text: &str,
     modifiers: Modifiers,
     backend: &TerminalBackend,
     bindings_layout: &BindingsLayout,
 ) -> InputAction {
+    if is_alt_only(&modifiers) {
+        return InputAction::BackendCall(BackendCommand::Write(format!("\x1b{text}").into_bytes()));
+    }
     if let Some(key) = Key::from_name(text) {
         if bindings_layout.get_action(
             InputKind::KeyCode(key),
@@ -2081,8 +2284,32 @@ fn process_keyboard_key(
         BindingAction::Esc(seq) => InputAction::BackendCall(
             BackendCommand::Write(seq.as_bytes().to_vec()),
         ),
+        BindingAction::Ignore if is_alt_only(&modifiers) => match alt_key_char(key, modifiers.shift) {
+            Some(c) => InputAction::BackendCall(BackendCommand::Write(format!("\x1b{c}").into_bytes())),
+            None => InputAction::Ignore,
+        },
         _ => InputAction::Ignore,
     }
+}
+
+/// Lines one wheel notch scrolls: the Windows mouse setting, which is
+/// `u32::MAX` for "one screen at a time".
+fn wheel_scroll_lines() -> f32 {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, out: *mut std::ffi::c_void, win_ini: u32) -> i32;
+        }
+        const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
+        let mut lines = 0u32;
+        // SAFETY: this action writes one `u32` through `out`.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+        if ok != 0 {
+            return lines.min(20) as f32;
+        }
+    }
+    3.0
 }
 
 /// pTerminal delta (conversation scrolling): upstream ALWAYS emitted a
@@ -2100,10 +2327,24 @@ fn process_mouse_wheel(
     font_size: f32,
     unit: MouseWheelUnit,
     delta: Vec2,
+    lines_per_notch: f32,
 ) -> Vec<InputAction> {
     // Positive = toward history (scroll up), matching `BackendCommand::Scroll`.
     let lines: i32 = match unit {
-        MouseWheelUnit::Line => (delta.y.signum() * delta.y.abs().ceil()) as i32,
+        // A touchpad sends small fractions of a notch; they add up instead of
+        // each rounding to a line. An app that asked for the mouse gets one
+        // report per whole notch and applies its own speed.
+        MouseWheelUnit::Line => {
+            let per_notch = if terminal_mode.intersects(TermMode::MOUSE_MODE) { 1.0 } else { lines_per_notch };
+            if state.wheel_carry * delta.y < 0.0 {
+                state.wheel_carry = 0.0;
+            }
+            state.wheel_carry += delta.y * per_notch;
+            // A tolerance, or ten tenths of a notch fall just short of one.
+            let lines = (state.wheel_carry + 1e-3 * delta.y.signum()).trunc();
+            state.wheel_carry -= lines;
+            lines as i32
+        },
         MouseWheelUnit::Point => {
             state.scroll_pixels -= delta.y;
             let l = (state.scroll_pixels / font_size).trunc();
@@ -2607,6 +2848,164 @@ mod shift_enter_event_path_tests {
     }
 }
 
+/// What gestures send to the program, through real egui frames.
+#[cfg(test)]
+mod input_bytes_tests {
+    use super::*;
+    use crate::backend::settings::BackendSettings;
+
+    struct Rig {
+        ctx: egui::Context,
+        backend: TerminalBackend,
+    }
+
+    impl Rig {
+        /// A terminal whose child has gone quiet, one frame in (so focused).
+        fn new(id: u64) -> Self {
+            let ctx = egui::Context::default();
+            let backend = TerminalBackend::new(
+                id,
+                ctx.clone(),
+                std::sync::mpsc::channel().0,
+                BackendSettings {
+                    shell: if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.to_string(),
+                    args: vec![],
+                    working_directory: None,
+                    scrolling_history: 200,
+                    env: vec![],
+                },
+                Default::default(),
+            )
+            .expect("spawn the test shell");
+            let mut rig = Self { ctx, backend };
+            rig.frame(Modifiers::NONE, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            rig.backend.take_sent();
+            rig
+        }
+
+        fn frame(&mut self, modifiers: Modifiers, events: Vec<egui::Event>) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            let backend = &mut self.backend;
+            self.ctx.clone().run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let view = TerminalView::new(ui, backend).set_focus(true);
+                    ui.add(view);
+                });
+            })
+        }
+
+        fn sent_by(&mut self, modifiers: Modifiers, events: Vec<egui::Event>) -> String {
+            self.frame(modifiers, events);
+            self.backend.take_sent()
+        }
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn primary(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn alt_letters_reach_the_program_as_meta_on_any_layout() {
+        let mut rig = Rig::new(960);
+        let alt = Modifiers::ALT;
+        assert_eq!(rig.sent_by(alt, vec![press(Key::V, alt)]), "\x1bv");
+        // A Thai layout also reports the character that key types.
+        assert_eq!(rig.sent_by(alt, vec![press(Key::P, alt), egui::Event::Text("ย".into())]), "\x1bp");
+        assert_eq!(rig.sent_by(alt, vec![press(Key::Period, alt), egui::Event::Text(".".into())]), "\x1b.");
+        assert_eq!(rig.sent_by(Modifiers::NONE, vec![egui::Event::Text("ย".into())]), "ย");
+    }
+
+    #[test]
+    fn cut_shortcuts_reach_the_program_as_their_keys() {
+        let mut rig = Rig::new(961);
+        assert_eq!(rig.sent_by(Modifiers::COMMAND | Modifiers::CTRL, vec![egui::Event::Cut]), "\x18");
+        assert_eq!(rig.sent_by(Modifiers::SHIFT, vec![egui::Event::Cut]), "\x1b[3;2~");
+    }
+
+    #[test]
+    fn a_paste_is_framed_when_the_program_asked_for_it() {
+        let mut rig = Rig::new(962);
+        assert_eq!(rig.sent_by(Modifiers::NONE, vec![egui::Event::Paste("a\nb".into())]), "a\nb");
+        rig.backend.feed("\x1b[?2004h");
+        assert_eq!(
+            rig.sent_by(Modifiers::NONE, vec![egui::Event::Paste("a\nb".into())]),
+            "\x1b[200~a\nb\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn holding_ctrl_underlines_the_link_under_a_still_pointer() {
+        let mut rig = Rig::new(966);
+        rig.backend.feed("\x1b[2J\x1b[H https://example.com/a-long-enough-address");
+        let hovered = |rig: &Rig| rig.backend.last_content().hovered_url.clone();
+        rig.frame(Modifiers::NONE, vec![egui::Event::PointerMoved(Pos2::new(100.0, 14.0))]);
+        rig.frame(Modifiers::NONE, vec![]);
+        assert_eq!(hovered(&rig), None);
+        rig.frame(Modifiers::COMMAND | Modifiers::CTRL, vec![]);
+        assert_eq!(hovered(&rig).as_deref(), Some("https://example.com/a-long-enough-address"));
+        rig.frame(Modifiers::NONE, vec![]);
+        assert_eq!(hovered(&rig), None);
+    }
+
+    #[test]
+    fn an_input_method_sends_only_what_it_commits() {
+        use egui::ImeEvent::{Commit, Preedit};
+        let mut rig = Rig::new(965);
+        let none = Modifiers::NONE;
+        let ime = |e| vec![egui::Event::Ime(e)];
+
+        let shown = rig.frame(none, ime(Preedit("にほ".into())));
+        assert!(shown.platform_output.ime.is_some(), "the OS must know this widget takes text");
+        let drawn = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "にほ"))
+        };
+        assert!(drawn(&shown), "the composition must be visible");
+        assert_eq!(rig.sent_by(none, vec![press(Key::Enter, none)]), "");
+        assert_eq!(rig.sent_by(none, ime(Commit("日本".into()))), "日本");
+        assert!(!drawn(&rig.frame(none, vec![])));
+        assert_eq!(rig.sent_by(none, vec![press(Key::Enter, none)]), "\r");
+    }
+
+    #[test]
+    fn programs_control_the_cursor() {
+        let mut rig = Rig::new(964);
+        let mut after = |out: &str| {
+            rig.backend.feed(out);
+            rig.backend.last_content().drawn_cursor()
+        };
+        assert_eq!(after("\x1b[?25l"), CursorShape::Hidden);
+        assert_eq!(after("\x1b[?25h\x1b[5 q"), CursorShape::Beam);
+        assert_eq!(after("\x1b[2 q"), CursorShape::Block);
+    }
+
+    /// The autoscroll of a selection dragged past an edge used to type arrow
+    /// keys into full-screen apps.
+    #[test]
+    fn dragging_a_selection_past_the_edge_types_nothing() {
+        let mut rig = Rig::new(963);
+        rig.backend.feed("\x1b[?1049h\x1b[Hsome text to select");
+        let start = Pos2::new(100.0, 100.0);
+        let past = Pos2::new(100.0, 700.0);
+        rig.frame(Modifiers::NONE, vec![egui::Event::PointerMoved(start)]);
+        rig.frame(Modifiers::NONE, vec![primary(start, true)]);
+        for _ in 0..3 {
+            rig.frame(Modifiers::NONE, vec![egui::Event::PointerMoved(past)]);
+        }
+        assert!(rig.backend.has_selection(), "the drag must still select");
+        assert_eq!(rig.backend.take_sent(), "");
+    }
+}
+
 #[cfg(test)]
 mod thai_composer_probe {
     use crate::backend::{BackendCommand, TerminalBackend};
@@ -2955,6 +3354,7 @@ mod run_coalescing_tests {
         s.push_str("\u{250c}\u{2500}\u{2500}\u{2510} box drawing \u{2502}\r\n");
         s.push_str("\x1b[7minverse span\x1b[0m normal \x1b[2mdim span\x1b[0m\r\n");
         s.push_str("\x1b[1mbold span\x1b[0m tail\r\n");
+        s.push_str("\x1b[4munder line\x1b[0m \x1b[9mstruck\x1b[0m \x1b[1;4:2mbold double\x1b[0m \x1b[4;1mก้\x1b[0m\r\n");
         s.push_str("trailing spaces here        \r\n");
         s.push_str("\x1b[44mblue bg run\x1b[0m\r\n");
         s
@@ -3399,6 +3799,67 @@ mod run_coalescing_tests {
         }
     }
 
+    fn text_shapes(shapes: &[Shape]) -> usize {
+        shapes.iter().filter(|s| matches!(s, Shape::Text(_))).count()
+    }
+
+    #[test]
+    fn styles_are_drawn() {
+        let lines = |ansi: &str| {
+            paint_both(&render_content(ansi), 1.0).1.iter().filter(|s| matches!(s, Shape::LineSegment { .. })).count()
+        };
+        assert_eq!(lines("plain"), 0);
+        assert_eq!(lines("\x1b[4munder"), 1);
+        assert_eq!(lines("\x1b[4:3mcurly"), 1);
+        assert_eq!(lines("\x1b[4:2mdouble"), 2);
+        assert_eq!(lines("\x1b[9mstruck"), 1);
+
+        let texts = |ansi: &str| text_shapes(&paint_both(&render_content(ansi), 1.0).1);
+        assert_eq!(texts("\x1b[1mbold"), 2 * texts("bold"));
+    }
+
+    /// The cursor's own shapes, drawn over the `x` of a one-character screen,
+    /// and the colour of that `x`.
+    fn cursor_over_x(shape: CursorShape, unfocused: bool) -> (Vec<RectShape>, egui::Color32) {
+        let mut content = render_content("x\r");
+        content.cursor_shape = shape;
+        content.unfocused = unfocused;
+        let shapes = paint_both(&content, 1.0).1;
+        let rects = shapes.iter().filter_map(|s| if let Shape::Rect(r) = s { Some(r.clone()) } else { None });
+        let ink = shapes.iter().find_map(|s| if let Shape::Text(t) = s { Some(t.fallback_color) } else { None });
+        (rects.collect(), ink.expect("the x must be drawn"))
+    }
+
+    #[test]
+    fn the_cursor_takes_the_shape_the_program_asked_for() {
+        let theme = &*DEFAULT_THEME;
+        let fg = theme.get_color(Color::Named(NamedColor::Foreground));
+        let bg = theme.get_color(Color::Named(NamedColor::Background));
+
+        let (rects, ink) = cursor_over_x(CursorShape::Block, false);
+        assert_eq!((rects[0].fill, rects[0].rect.width()), (fg, CELL_W as f32));
+        assert_eq!(ink, bg, "the character under a block must stay readable");
+
+        let (rects, ink) = cursor_over_x(CursorShape::Beam, false);
+        assert!(rects[0].rect.width() < CELL_W as f32 / 2.0 && ink == fg);
+        let (rects, ink) = cursor_over_x(CursorShape::Underline, false);
+        assert!(rects[0].rect.height() < CELL_H as f32 / 2.0 && ink == fg);
+        let (rects, ink) = cursor_over_x(CursorShape::Block, true);
+        assert!(rects[0].fill == egui::Color32::TRANSPARENT && ink == fg);
+
+        assert!(cursor_over_x(CursorShape::Hidden, false).0.is_empty());
+        assert!(cursor_over_x(CursorShape::Hidden, true).0.is_empty());
+    }
+
+    #[test]
+    fn moving_focus_repaints_the_cursor_row_from_the_cache() {
+        let mut content = render_content("a\r\nb");
+        let mut cache = RowShapeCache::default();
+        paint_cached(&mut cache, &content);
+        content.unfocused = true;
+        assert_eq!(paint_cached(&mut cache, &content), 1);
+    }
+
     /// A hovered hyperlink and an active selection both change per-cell
     /// render state mid-row, so they exercise run splitting at both ends of
     /// a span as well as the coalesced underline.
@@ -3771,17 +4232,29 @@ mod run_split_tests {
         assert!(joins_run(&inv0, &inv));
     }
 
-    /// BOLD is in this list, not in `unrendered_flags_do_not_break_the_run`,
-    /// and that is not a mistake: alacritty's `DIM_BOLD` is the compound
-    /// mask `DIM | BOLD`, so the renderer's `intersects(DIM | DIM_BOLD)`
-    /// dims plain-bold cells as well. Whether or not that is what upstream
-    /// meant, it is what the pixels do, so a run must break on it.
     #[test]
-    fn dim_breaks_the_run() {
-        for dim in [Flags::DIM, Flags::DIM_BOLD, Flags::BOLD] {
-            let d = styled(1, 'a', dim, false, false, false);
-            assert!(!joins_run(&plain(0), &d), "{dim:?} must break the run");
+    fn drawn_styles_break_the_run() {
+        for f in [
+            Flags::DIM,
+            Flags::DIM_BOLD,
+            Flags::BOLD,
+            Flags::UNDERLINE,
+            Flags::DOUBLE_UNDERLINE,
+            Flags::UNDERCURL,
+            Flags::STRIKEOUT,
+            Flags::HIDDEN,
+        ] {
+            let d = styled(1, 'a', f, false, false, false);
+            assert!(!joins_run(&plain(0), &d), "{f:?} must break the run");
+            assert!(joins_run(&styled(0, 'a', f, false, false, false), &d), "{f:?} must join itself");
         }
+    }
+
+    #[test]
+    fn bold_keeps_the_text_colour_and_dim_fades_it() {
+        assert_eq!(styled(0, 'a', Flags::BOLD, false, false, false).fg, FG);
+        assert_ne!(styled(0, 'a', Flags::DIM, false, false, false).fg, FG);
+        assert_ne!(styled(0, 'a', Flags::DIM_BOLD, false, false, false).fg, FG);
     }
 
     #[test]
@@ -3831,16 +4304,12 @@ mod run_split_tests {
         assert!(joins_run(&link0, &link));
     }
 
-    /// ITALIC/UNDERLINE/STRIKEOUT are never read by this renderer (one
-    /// `FontId` for the whole grid, no decoration drawing outside the
-    /// hyperlink hover), so breaking on them would cost runs and change
-    /// nothing on screen. BOLD is NOT here — see `dim_breaks_the_run`.
+    /// ITALIC is never read by this renderer (one `FontId` for the whole
+    /// grid), so breaking on it would cost runs and change nothing on screen.
     #[test]
-    fn unrendered_flags_do_not_break_the_run() {
-        for f in [Flags::ITALIC, Flags::UNDERLINE, Flags::STRIKEOUT] {
-            let next = styled(1, 'a', f, false, false, false);
-            assert!(joins_run(&plain(0), &next), "{f:?} should not split");
-        }
+    fn italic_does_not_break_the_run() {
+        let next = styled(1, 'a', Flags::ITALIC, false, false, false);
+        assert!(joins_run(&plain(0), &next));
     }
 
     #[test]

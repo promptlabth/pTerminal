@@ -327,17 +327,12 @@ impl TabTerm {
         self.backend.process_command(BackendCommand::ClearScreen);
     }
 
-    /// Writes `s` to the child's stdin as-is, with no appended `\r` — the
-    /// context menu's "Paste". Distinct from [`TabTerm::write_input`] only
-    /// in name/call site (both end up at the identical
-    /// `BackendCommand::Write`); kept separate because they answer
-    /// different questions at their call sites ("paste this" vs. "submit
-    /// this program-generated text"), and `write_input`'s doc comment about
-    /// `\r`-must-arrive-as-its-own-burst is specific to programmatic
-    /// message delivery, not clipboard paste.
+    /// Pastes `s` into the child, with no appended `\r` — the context menu's
+    /// "Paste". Unlike [`TabTerm::write_input`] the text is untrusted and is
+    /// framed as a paste when the program asked for that.
     pub fn paste_str(&mut self, s: &str) {
         self.backend
-            .process_command(BackendCommand::Write(s.as_bytes().to_vec()));
+            .process_command(BackendCommand::Paste(s.to_owned()));
     }
 
     /// Writes raw bytes to the child's stdin, the same path `view.rs` uses

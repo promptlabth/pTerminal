@@ -10,7 +10,8 @@
 //! returns a [`LinkHover`] and the facade decides where that lands.
 
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Direction, Line, Point};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::Term;
 use std::ops::Index;
@@ -38,6 +39,8 @@ pub(super) struct LinkDetector {
     /// A match only becomes a hover target if the file EXISTS on disk —
     /// see [`Self::hover_at`].
     path_regex: RegexSearch,
+    /// Quoted text, the one place a path may contain spaces.
+    quoted_regex: RegexSearch,
     /// The directory this terminal's child was spawned in — relative path
     /// matches resolve against it. The child's LIVE cwd isn't tracked
     /// (ponytail: spawn cwd covers repo-rooted compiler/agent output).
@@ -53,26 +56,30 @@ impl LinkDetector {
         let url_regex = RegexSearch::new(r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
 
         // Candidate file paths: optional drive letter, at least one dir
-        // separator, a dot-extension, optional `:line` suffix. No spaces
-        // (ponytail: unquoted spaced paths are rare in terminal output).
+        // separator, a dot-extension, optional `:line:column` suffix. No
+        // spaces (see `quoted_regex`). Brackets and `@+$` occur in web
+        // projects (`app/[id]/page.tsx`, `node_modules/@types/…`).
         // Deliberately loose — the existence check at hover time is the
         // real filter.
         // `~` in the tail too: Windows 8.3 short names (`C:\Users\RUNNER~1\...`)
         // are real paths — caught live by the CI runner's temp dir.
         let path_regex = RegexSearch::new(
-            r#"([A-Za-z]:)?[\w.~-]*[\\/][\w\\/.~-]+\.[A-Za-z0-9]+(:\d+)?"#,
+            r#"([A-Za-z]:)?[\w.~@+$()\[\]-]*[\\/][\w\\/.~@+$()\[\]-]+\.[A-Za-z0-9]+(:\d+){0,2}"#,
         )
         .unwrap();
+        let quoted_regex = RegexSearch::new(r#""[^"]+"|'[^']+'|`[^`]+`"#).unwrap();
 
         Self {
             url_regex,
             path_regex,
+            quoted_regex,
             spawn_cwd,
             file_open_request: None,
         }
     }
 
-    /// The link under `point`, if any: a URL first, else an existing file.
+    /// The link under `point`, if any: one the program declared (OSC 8), a
+    /// URL, else an existing file.
     ///
     /// pTerminal perf delta: the matched text is extracted here, at hover
     /// time, from the LIVE grid (upstream walked the cloned grid at click
@@ -83,20 +90,31 @@ impl LinkDetector {
     /// on every hover to get around a borrow of the whole backend; a
     /// detector of its own needs no such workaround.
     pub(super) fn hover_at<T>(&mut self, terminal: &Term<T>, point: Point) -> Option<LinkHover> {
-        let url_range = regex_match_at(terminal, point, &mut self.url_regex);
-        if let Some(range) = url_range {
-            let url = match_text(terminal, &range);
-            return Some(LinkHover::Url { range, url });
+        if let Some((range, uri)) = declared_link_at(terminal, point) {
+            return link_to(range, uri);
+        }
+        if let Some(range) = regex_match_at(terminal, point, &mut self.url_regex) {
+            let mut url = match_text(terminal, &range);
+            let extra = trailing_punctuation(&url);
+            url.truncate(url.len() - extra);
+            let end = range.end().sub(terminal, Boundary::None, extra);
+            return (point <= end).then(|| link_to(*range.start()..=end, url)).flatten();
         }
         // pTerminal delta (Ctrl+click file paths): no URL under the
         // pointer — try a file-path candidate. It only becomes a
         // hover target (underline + clickable) if the file EXISTS,
         // which is what keeps the loose regex honest.
-        let path_range = regex_match_at(terminal, point, &mut self.path_regex);
-        let range = path_range?;
-        let path =
-            resolve_existing_file(&match_text(terminal, &range), self.spawn_cwd.as_deref())?;
-        Some(LinkHover::File { range, path })
+        let cwd = self.spawn_cwd.as_deref();
+        [&mut self.quoted_regex, &mut self.path_regex].into_iter().find_map(|regex| {
+            let range = regex_match_at(terminal, point, regex)?;
+            let text = match_text(terminal, &range);
+            let path = resolve_existing_file(&text, cwd).or_else(|| {
+                // `(src/app.rs:12)`, `"C:\Program Files\x.txt"`
+                let inner = text.trim_matches(['"', '\'', '`']).trim_start_matches(['(', '[']);
+                resolve_existing_file(inner, cwd)
+            })?;
+            Some(LinkHover::File { range, path })
+        })
     }
 
     /// pTerminal delta (Ctrl+click file paths): opened by pTerminal
@@ -126,14 +144,99 @@ pub(super) fn open_url(url: &str) {
     let _ = open::that(url);
 }
 
+/// Where a link leads, or `None` for one that must not be followed. A program
+/// chooses an OSC 8 target freely and shows any text for it, so nothing here
+/// may reach the OS as something to run: a `file:` link opens in the editor.
+fn link_to(range: Match, uri: String) -> Option<LinkHover> {
+    let (scheme, rest) = uri.split_once(':')?;
+    match scheme.to_ascii_lowercase().as_str() {
+        "file" => {
+            let path = file_uri_path(rest)?;
+            Some(LinkHover::File { range, path: resolve_existing_file(&path, None)? })
+        },
+        "http" | "https" | "mailto" | "ftp" | "git" | "ssh" | "news" | "magnet" | "ipfs" | "ipns"
+        | "gemini" | "gopher" => Some(LinkHover::Url { range, url: uri }),
+        _ => None,
+    }
+}
+
+/// The local path in the part of a `file:` URI after the scheme.
+fn file_uri_path(rest: &str) -> Option<String> {
+    let after_host = rest.strip_prefix("//").map_or(Some(rest), |r| Some(&r[r.find('/')?..]))?;
+    let mut bytes = Vec::new();
+    let mut chars = after_host.bytes();
+    while let Some(b) = chars.next() {
+        if b == b'%' {
+            let hex = [chars.next()?, chars.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    // `/C:/x` names a drive, not a root directory.
+    match path.strip_prefix('/') {
+        Some(drive) if drive.as_bytes().get(1) == Some(&b':') => Some(drive.to_owned()),
+        _ => Some(path),
+    }
+}
+
+/// The OSC 8 link of the cell at `point` and the cells around it that share it.
+fn declared_link_at<T>(terminal: &Term<T>, point: Point) -> Option<(Match, String)> {
+    let grid = terminal.grid();
+    let link = grid[point].hyperlink()?;
+    let same = |p: Point| grid[p].hyperlink().as_ref() == Some(&link);
+    let (mut start, mut end) = (point, point);
+    loop {
+        let previous = start.sub(terminal, Boundary::Grid, 1);
+        if previous == start || !same(previous) {
+            break;
+        }
+        start = previous;
+    }
+    loop {
+        let next = end.add(terminal, Boundary::Grid, 1);
+        if next == end || !same(next) {
+            break;
+        }
+        end = next;
+    }
+    Some((start..=end, link.uri().to_owned()))
+}
+
+/// How many bytes at the end of `url` belong to the sentence around it: final
+/// punctuation, and a closing bracket the URL itself never opened.
+fn trailing_punctuation(url: &str) -> usize {
+    let mut rest = url;
+    while let Some(last) = rest.chars().next_back() {
+        let extra = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' => true,
+            ')' => rest.matches(')').count() > rest.matches('(').count(),
+            ']' => rest.matches(']').count() > rest.matches('[').count(),
+            _ => false,
+        };
+        if !extra {
+            break;
+        }
+        rest = &rest[..rest.len() - 1];
+    }
+    url.len() - rest.len()
+}
+
 /// The grid text covered by `range` — shared by the URL and file-path
 /// hover extraction.
 fn match_text<T>(terminal: &Term<T>, range: &Match) -> String {
     let start = *range.start();
     let end = *range.end();
     let mut text = String::from(terminal.grid().index(start).c);
+    if start == end {
+        return text;
+    }
     for indexed in terminal.grid().iter_from(start) {
-        text.push(indexed.c);
+        if !indexed.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            text.push(indexed.c);
+            text.extend(indexed.zerowidth().unwrap_or_default());
+        }
         if indexed.point == end {
             break;
         }
@@ -172,11 +275,15 @@ fn visible_regex_match_iter<'a, T>(
 
 /// pTerminal delta (Ctrl+click file paths): turns a regex match's text into
 /// an absolute path of an EXISTING file, or `None`. Strips a trailing
-/// `:line` suffix (compiler/`file:line` convention — the editor has no
+/// `:line` or `:line:column` suffix (compiler/`file:line` convention — the editor has no
 /// goto-line yet, so the number is dropped; ponytail ceiling). Relative
 /// candidates resolve against `cwd` (the terminal's spawn directory).
 fn resolve_existing_file(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    let candidate = PathBuf::from(strip_line_suffix(text));
+    // Merely looking at `\\host\share` signs in to that host.
+    if text.starts_with(['\\', '/']) && text[1..].starts_with(['\\', '/']) {
+        return None;
+    }
+    let candidate = PathBuf::from(strip_line_suffix(strip_line_suffix(text)));
     let full = if candidate.is_absolute() {
         candidate
     } else {
@@ -201,6 +308,84 @@ fn strip_line_suffix(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The target of the link at column `col` of a screen showing `output`,
+    /// and the columns it underlines.
+    fn link(output: &str, col: usize, cwd: Option<&Path>) -> Option<(String, usize, usize)> {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+        let mut term = Term::new(Config::default(), &TermSize::new(200, 5), VoidListener);
+        Processor::<StdSyncHandler>::new().advance(&mut term, output.as_bytes());
+        let mut links = LinkDetector::new(cwd.map(Path::to_owned));
+        let (range, target) = match links.hover_at(&term, Point::new(Line(0), Column(col)))? {
+            LinkHover::Url { range, url } => (range, url),
+            LinkHover::File { range, path } => (range, path.display().to_string()),
+        };
+        Some((target, range.start().column.0, range.end().column.0))
+    }
+
+    #[test]
+    fn a_url_ends_before_the_sentence_does() {
+        let url = |s: &str| link(s, 8, None).map(|l| l.0);
+        assert_eq!(link("see (https://a.co/b).", 8, None), Some(("https://a.co/b".into(), 5, 18)));
+        assert_eq!(url("     https://a.co/x_(y)"), Some("https://a.co/x_(y)".into()));
+        assert_eq!(url("     https://a.co/?q=1, then"), Some("https://a.co/?q=1".into()));
+        assert_eq!(link("see (https://a.co/b).", 19, None), None);
+    }
+
+    #[test]
+    fn a_link_the_program_declared_leads_to_its_target() {
+        let osc8 = |uri: &str| format!("go \x1b]8;;{uri}\x1b\\here\x1b]8;;\x1b\\ now");
+        assert_eq!(link(&osc8("https://a.co"), 4, None), Some(("https://a.co".into(), 3, 6)));
+        assert_eq!(link(&osc8("https://a.co"), 8, None), None);
+        assert_eq!(link(&osc8("ms-settings:display"), 4, None), None);
+        assert_eq!(link(&osc8("file:///C:/no/such.exe"), 4, None), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.txt");
+        std::fs::write(&file, "x").unwrap();
+        let slashed = file.display().to_string().replace('\\', "/").replace(' ', "%20");
+        let uri = format!("file:///{}", slashed.trim_start_matches('/'));
+        let target = link(&osc8(&uri), 4, None).expect("the file exists").0;
+        assert_eq!(Path::new(&target), file);
+    }
+
+    #[test]
+    fn paths_are_found_in_the_ways_tools_print_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["app/[id]/page.tsx", "src/a.rs", "my docs/b.txt"] {
+            let f = dir.path().join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "x").unwrap();
+        }
+        let found = |s: &str| {
+            let (path, ..) = link(s, 9, Some(dir.path()))?;
+            Some(path.replace('\\', "/").rsplit_once('/').unwrap().1.to_owned())
+        };
+        assert_eq!(found("at   src/a.rs:12:5").as_deref(), Some("a.rs"));
+        assert_eq!(found("at  (src/a.rs:12)").as_deref(), Some("a.rs"));
+        assert_eq!(found("at   app/[id]/page.tsx:3").as_deref(), Some("page.tsx"));
+        assert_eq!(found("at  \"my docs/b.txt\"").as_deref(), Some("b.txt"));
+        assert_eq!(found("at   src/missing.rs"), None);
+    }
+
+    #[test]
+    fn a_malformed_file_link_is_ignored() {
+        for rest in ["é:x", "/é:x", "//", "//host", "///C%3", "///%zz", "///%ff", ""] {
+            if let Some(path) = file_uri_path(rest) {
+                assert_eq!(resolve_existing_file(&path, None), None, "{rest}");
+            }
+        }
+        assert_eq!(file_uri_path("///C:/a%20b").as_deref(), Some("C:/a b"));
+        assert_eq!(file_uri_path("///%5C%5Chost/share/x").and_then(|p| resolve_existing_file(&p, None)), None);
+    }
+
+    #[test]
+    fn network_paths_are_never_probed() {
+        assert_eq!(resolve_existing_file(r"\\localhost\c$\Windows\win.ini", None), None);
+        assert_eq!(resolve_existing_file("//localhost/c$/Windows/win.ini", None), None);
+    }
 
     #[test]
     fn strip_line_suffix_rules() {
