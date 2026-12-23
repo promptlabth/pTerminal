@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{Error, Result};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::IntoRawHandle;
+use std::os::windows::io::AsRawHandle;
 use std::{mem, ptr};
 
-use windows_sys::Win32::Foundation::{HANDLE, S_OK};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
@@ -160,8 +160,8 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
     // Create the Pseudo Console, using the pipes.
     // pTerminal delta: pass the implementation's flags, and if a conpty.dll
     // ever rejects them fall back to the flag-free call rather than panic.
-    let conin_raw = conin_pty_handle.into_raw_handle() as HANDLE;
-    let conout_raw = conout_pty_handle.into_raw_handle() as HANDLE;
+    let conin_raw = conin_pty_handle.as_raw_handle() as HANDLE;
+    let conout_raw = conout_pty_handle.as_raw_handle() as HANDLE;
     let create = |flags: u32, out: &mut HPCON| unsafe {
         (api.create)(window_size.into(), conin_raw, conout_raw, flags, out as *mut _)
     };
@@ -171,7 +171,17 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
         result = create(0, &mut pty_handle);
     }
 
-    assert_eq!(result, S_OK);
+    // pTerminal delta: upstream panicked here.
+    if result != S_OK {
+        return Err(Error::from_raw_os_error(result));
+    }
+    let conpty = Conpty { handle: pty_handle as HPCON, api };
+
+    // pTerminal delta: upstream leaked these. The pseudoconsole has its own
+    // duplicates; while ours stay open the reader thread never sees the end
+    // of the output, so every closed terminal strands it.
+    drop(conin_pty_handle);
+    drop(conout_pty_handle);
 
     let mut success;
 
@@ -276,11 +286,14 @@ pub fn new(config: &Options, window_size: WindowSize) -> Result<Pty> {
         }
     }
 
+    // pTerminal delta: `ChildExitWatcher` closes `hProcess`; nothing needs
+    // the thread handle.
+    unsafe { CloseHandle(proc_info.hThread) };
+
     let conin = UnblockedWriter::new(conin, PIPE_CAPACITY);
     let conout = UnblockedReader::new(conout, PIPE_CAPACITY);
 
     let child_watcher = ChildExitWatcher::new(proc_info.hProcess)?;
-    let conpty = Conpty { handle: pty_handle as HPCON, api };
 
     Ok(Pty::new(conpty, conout, conin, child_watcher))
 }
@@ -345,7 +358,11 @@ fn add_windows_env_key_value_to_block(block: &mut Vec<u16>, key: &OsStr, value: 
 impl OnResize for Conpty {
     fn on_resize(&mut self, window_size: WindowSize) {
         let result = unsafe { (self.api.resize)(self.handle, window_size.into()) };
-        assert_eq!(result, S_OK);
+        // pTerminal delta: upstream panicked, which killed the PTY thread and
+        // froze the terminal without ever reporting an exit.
+        if result != S_OK {
+            warn!("ResizePseudoConsole failed: {result:#x}");
+        }
     }
 }
 

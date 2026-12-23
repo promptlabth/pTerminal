@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use polling::os::iocp::{CompletionPacket, PollerIocpExt};
 use polling::{Event, Poller};
 
-use windows_sys::Win32::Foundation::{BOOLEAN, FALSE, HANDLE};
+use windows_sys::Win32::Foundation::{BOOLEAN, CloseHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessId, INFINITE, RegisterWaitForSingleObject, UnregisterWait,
+    GetExitCodeProcess, GetProcessId, INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx,
     WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
 };
 
@@ -60,6 +60,8 @@ pub struct ChildExitWatcher {
 }
 
 impl ChildExitWatcher {
+    /// Takes ownership of `child_handle`: it is closed on drop, or here on
+    /// failure (pTerminal delta — upstream leaked it).
     pub fn new(child_handle: HANDLE) -> Result<ChildExitWatcher, Error> {
         let (event_tx, event_rx) = mpsc::channel();
 
@@ -85,7 +87,9 @@ impl ChildExitWatcher {
         };
 
         if success == 0 {
-            Err(Error::last_os_error())
+            let err = Error::last_os_error();
+            unsafe { CloseHandle(child_handle) };
+            Err(err)
         } else {
             let pid = unsafe { NonZeroU32::new(GetProcessId(child_handle)) };
             Ok(ChildExitWatcher {
@@ -146,20 +150,28 @@ impl ChildExitWatcher {
 impl Drop for ChildExitWatcher {
     fn drop(&mut self) {
         unsafe {
-            UnregisterWait(self.wait_handle.load(Ordering::Relaxed) as HANDLE);
+            // pTerminal delta: wait for a running exit callback, which reads
+            // the process handle, before closing it.
+            UnregisterWaitEx(self.wait_handle.load(Ordering::Relaxed) as HANDLE, INVALID_HANDLE_VALUE);
+            CloseHandle(self.child_handle.load(Ordering::Relaxed) as HANDLE);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::io::AsRawHandle;
-    use std::process::Command;
+    use std::os::windows::io::{AsHandle, IntoRawHandle};
+    use std::process::{Child, Command};
     use std::sync::Arc;
     use std::time::Duration;
 
     use super::super::PTY_CHILD_EVENT_TOKEN;
     use super::*;
+
+    /// The watcher closes the handle it is given, and `Child` closes its own.
+    fn owned_handle(child: &Child) -> HANDLE {
+        child.as_handle().try_clone_to_owned().unwrap().into_raw_handle() as HANDLE
+    }
 
     #[test]
     pub fn event_is_emitted_when_child_exits() {
@@ -168,7 +180,7 @@ mod tests {
         let poller = Arc::new(Poller::new().unwrap());
 
         let mut child = Command::new("cmd.exe").spawn().unwrap();
-        let child_exit_watcher = ChildExitWatcher::new(child.as_raw_handle() as HANDLE).unwrap();
+        let child_exit_watcher = ChildExitWatcher::new(owned_handle(&child)).unwrap();
         child_exit_watcher.register(&poller, Event::readable(PTY_CHILD_EVENT_TOKEN));
 
         child.kill().unwrap();
@@ -190,7 +202,7 @@ mod tests {
         let poller = Arc::new(Poller::new().unwrap());
 
         let mut child = Command::new("cmd.exe").args(["/c", "exit", "4"]).spawn().unwrap();
-        let child_exit_watcher = ChildExitWatcher::new(child.as_raw_handle() as HANDLE).unwrap();
+        let child_exit_watcher = ChildExitWatcher::new(owned_handle(&child)).unwrap();
         child.wait().unwrap();
         // Let the wait-thread callback run before interest exists.
         std::thread::sleep(Duration::from_millis(100));
