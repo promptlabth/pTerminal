@@ -374,6 +374,8 @@ impl TerminalBackend {
                 c.hovered_file = None;
             },
             LinkAction::Open => {
+                // Output may have moved the text since the last hover.
+                self.process_link_action(terminal, LinkAction::Hover, point);
                 let c = self.snapshot.content();
                 if let Some(url) = &c.hovered_url {
                     links::open_url(url);

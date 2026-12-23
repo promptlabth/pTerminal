@@ -351,6 +351,12 @@ whatever the running program itself does with your input:
   bottom edge scrolls the view toward the pointer and keeps extending the selection,
   including while the pointer is held still past the edge. Releasing the mouse button while
   still past the edge stops the scrolling cleanly instead of letting it run away.
+- **Links** — hold `Ctrl` to underline the link under the pointer, `Ctrl+click` to open it.
+  URLs and links a program declares itself (OSC 8) open in your browser; paths of existing
+  files (`src/app.rs:12:5`, `app/[id]/page.tsx`, quoted paths with spaces) open in an editor
+  tab. Network paths (`\\host\share`) are never followed.
+- **Input methods** — Chinese, Japanese and Korean input methods work; the text being
+  composed is shown at the cursor.
 - **Right-click menu** — right-click anywhere in the terminal for **Copy** (greyed out when
   nothing is selected), **Paste**, **Select All**, and **Clear** (empties both the visible
   screen and the scrollback history). Multi-line selections and Select All copy with real

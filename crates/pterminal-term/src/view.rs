@@ -1291,6 +1291,8 @@ pub struct TerminalViewState {
     /// Text an input method is still composing, shown at the cursor and not
     /// yet sent.
     preedit: String,
+    /// Whether Ctrl, which makes links clickable, was held last frame.
+    link_keys: bool,
     current_mouse_position_on_grid: TerminalGridPoint,
 }
 
@@ -1760,6 +1762,17 @@ impl<'a> TerminalView<'a> {
                     InputAction::Ignore => {},
                 }
             }
+        }
+
+        // Pressing Ctrl over a link underlines it without moving the mouse.
+        let link_keys = modifiers.command_only();
+        if link_keys != state.link_keys {
+            state.link_keys = link_keys;
+            let action = if link_keys && pointer_inside { LinkAction::Hover } else { LinkAction::Clear };
+            self.backend.process_command(BackendCommand::ProcessLink(
+                action,
+                state.current_mouse_position_on_grid,
+            ));
         }
 
         // pTerminal delta 8: auto-scroll while drag-selecting past the top or
@@ -2928,6 +2941,20 @@ mod input_bytes_tests {
             rig.sent_by(Modifiers::NONE, vec![egui::Event::Paste("a\nb".into())]),
             "\x1b[200~a\nb\x1b[201~"
         );
+    }
+
+    #[test]
+    fn holding_ctrl_underlines_the_link_under_a_still_pointer() {
+        let mut rig = Rig::new(966);
+        rig.backend.feed("\x1b[2J\x1b[H https://example.com/a-long-enough-address");
+        let hovered = |rig: &Rig| rig.backend.last_content().hovered_url.clone();
+        rig.frame(Modifiers::NONE, vec![egui::Event::PointerMoved(Pos2::new(100.0, 14.0))]);
+        rig.frame(Modifiers::NONE, vec![]);
+        assert_eq!(hovered(&rig), None);
+        rig.frame(Modifiers::COMMAND | Modifiers::CTRL, vec![]);
+        assert_eq!(hovered(&rig).as_deref(), Some("https://example.com/a-long-enough-address"));
+        rig.frame(Modifiers::NONE, vec![]);
+        assert_eq!(hovered(&rig), None);
     }
 
     #[test]
