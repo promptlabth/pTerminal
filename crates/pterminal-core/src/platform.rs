@@ -215,9 +215,112 @@ pub fn scrub_inherited_session_env() {
     }
 }
 
+/// Adds folders an installer has put on PATH since pTerminal started, so new
+/// tabs find a program installed meanwhile. Nothing already on PATH moves.
+#[cfg(windows)]
+pub fn refresh_path() {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let saved = [
+        (HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (HKEY_CURRENT_USER, "Environment"),
+    ]
+    .map(|(root, key)| registry_string(root, key, "Path").unwrap_or_default());
+    let merged = merge_paths(&current, &saved);
+    if merged != current {
+        // SAFETY: always sound on Windows, where the OS locks the environment.
+        unsafe { std::env::set_var("PATH", merged) };
+    }
+}
+
+#[cfg(not(windows))]
+pub fn refresh_path() {}
+
+/// Lets Ctrl+C interrupt programs in the terminals. A process started with
+/// Ctrl+C ignored (by a launcher or a script) passes that on to its children.
+pub fn accept_ctrl_c() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+        }
+        // SAFETY: a null handler with `add == 0` only clears the ignore flag.
+        unsafe { SetConsoleCtrlHandler(std::ptr::null(), 0) };
+    }
+}
+
+/// `current` with the entries of `saved` it lacks added at the end.
+#[cfg(any(windows, test))]
+fn merge_paths(current: &str, saved: &[String]) -> String {
+    let key = |p: &str| p.trim_end_matches(['\\', '/']).to_lowercase();
+    let mut merged = current.trim_end_matches(';').to_owned();
+    let mut seen: std::collections::HashSet<String> = current.split(';').map(key).collect();
+    for entry in saved.iter().flat_map(|s| s.split(';')).map(str::trim).filter(|e| !e.is_empty()) {
+        if seen.insert(key(entry)) {
+            merged.push(';');
+            merged.push_str(entry);
+        }
+    }
+    if merged.len() == current.trim_end_matches(';').len() { current.to_owned() } else { merged }
+}
+
+#[cfg(windows)]
+const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+#[cfg(windows)]
+const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+
+/// A string in the registry, with `%VARIABLES%` in it expanded.
+#[cfg(windows)]
+fn registry_string(root: isize, key: &str, value: &str) -> Option<String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            root: isize,
+            key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut u16,
+            bytes: *mut u32,
+        ) -> i32;
+    }
+    const RRF_RT_REG_SZ: u32 = 2; // also matches REG_EXPAND_SZ, once expanded
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, value) = (wide(key), wide(value));
+    // Longer than any environment variable may be.
+    let mut buf = vec![0u16; 32_768];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: both strings are NUL-terminated and `bytes` is the size of `buf`.
+    let status = unsafe {
+        RegGetValueW(root, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr(), &mut bytes)
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0)?;
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newly_installed_folders_join_the_end_of_path() {
+        let merge = |current, saved: &str| merge_paths(current, &[saved.to_owned()]);
+        assert_eq!(merge(r"C:\dev;C:\Win", r"c:\win\;C:\new;;C:\new"), r"C:\dev;C:\Win;C:\new");
+        assert_eq!(merge(r"C:\dev;", r"C:\dev"), r"C:\dev;", "unchanged when nothing is new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_saved_path_is_read_with_its_variables_expanded() {
+        let key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+        let path = registry_string(HKEY_LOCAL_MACHINE, key, "Path").unwrap().to_lowercase();
+        assert!(path.contains(r"\windows\system32"), "{path}");
+        assert!(!path.contains("%systemroot%"), "{path}");
+        assert_eq!(registry_string(HKEY_LOCAL_MACHINE, key, "pTerminal has no such value"), None);
+    }
 
     #[test]
     fn inherited_session_vars_are_the_claude_session_family_only() {

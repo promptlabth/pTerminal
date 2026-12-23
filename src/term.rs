@@ -385,6 +385,7 @@ pub fn spawn_agent(
             shared_md: spec.main_repo_shared_md.clone(),
             agent_readme: spec.agent_readme.clone(),
         };
+        pterminal_core::platform::refresh_path();
         // Resolve the tab's launch profile: an explicit one from the caller
         // (a resume hands back the saved profile) wins; otherwise a fresh tab
         // is seeded from the cwd map in `launch-profiles.json`. A malformed
@@ -470,6 +471,7 @@ pub fn spawn_shell(
     id: u64,
     cwd: &Path,
 ) -> anyhow::Result<Tab> {
+    pterminal_core::platform::refresh_path();
     let sh = pterminal_core::platform::shell();
     let term = TabTerm::spawn(ctx, id, &sh.program, &sh.args, cwd)?;
     Ok(Tab {
@@ -728,6 +730,7 @@ impl Tab {
     }
 
     pub fn respawn(&mut self, ctx: &eframe::egui::Context) -> anyhow::Result<()> {
+        pterminal_core::platform::refresh_path();
         let term = match self.kind {
             TabKind::Agent => {
                 let _ = std::fs::write(hooks::events_file(self.id), "");

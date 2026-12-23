@@ -35,6 +35,7 @@ fn main() -> eframe::Result<()> {
     // surfacing on its Remote Control and messaging socket instead of being an
     // independent root session. No-op when launched from a clean environment.
     pterminal_core::platform::scrub_inherited_session_env();
+    pterminal_core::platform::accept_ctrl_c();
 
     let argv: Vec<String> = std::env::args().collect();
     // `pterminal remote …`: talk to another machine's pTerminal over the

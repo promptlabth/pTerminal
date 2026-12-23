@@ -116,9 +116,10 @@ pub fn read_new(path: &Path, offset: u64) -> std::io::Result<Batch> {
 /// and trims the result — used to render a possibly multi-line message
 /// body on a single status/notification line.
 pub fn flatten(text: &str) -> String {
+    // Typed into a terminal, a control character is a key press.
     text.replace("\r\n", " ")
-        .replace('\n', " ")
-        .replace('\r', " ")
+        .replace(['\n', '\r', '\t'], " ")
+        .replace(|c: char| c.is_control(), "")
         .trim()
         .to_string()
 }
@@ -988,6 +989,7 @@ mod tests {
         assert_eq!(flatten("a\nb\rc"), "a b c");
         assert_eq!(flatten("  padded \n text  "), "padded   text"); // outer trim only
         assert_eq!(flatten("single line"), "single line");
+        assert_eq!(flatten("a\tb\x1b[A\x03\u{9b}c"), "a b[Ac");
     }
 
     #[test]
