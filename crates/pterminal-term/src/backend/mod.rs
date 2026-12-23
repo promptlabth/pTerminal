@@ -287,6 +287,11 @@ impl TerminalBackend {
         self.last_content()
     }
 
+    /// Tells the painter whether keyboard input goes to this terminal.
+    pub(crate) fn set_focused(&mut self, focused: bool) {
+        self.snapshot.content_mut().unfocused = !focused;
+    }
+
     pub fn last_content(&self) -> &RenderableContent {
         self.snapshot.content()
     }

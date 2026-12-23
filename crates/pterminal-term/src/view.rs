@@ -2,7 +2,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point as TerminalGridPoint;
 use alacritty_terminal::term::cell;
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use egui::epaint::RectShape;
 use egui::{CornerRadius, Key};
 use egui::Modifiers;
@@ -375,17 +375,13 @@ fn run_geometry(
 /// the other's swapped pair paint identically, so they genuinely do belong
 /// in one run, and nothing downstream can tell the difference.
 ///
-/// ITALIC, UNDERLINE and STRIKEOUT are deliberately absent: this renderer
-/// never reads them (there is one `FontId` for the whole grid and no
-/// underline/strikeout drawing outside the hyperlink hover), so breaking a
-/// run on them would fragment runs without changing a single pixel.
-///
-/// BOLD *is* folded in, though not on purpose. `Flags::DIM_BOLD` is a
-/// COMPOUND mask (`DIM | BOLD`) in alacritty, so the renderer's
-/// `intersects(DIM | DIM_BOLD)` dim test also fires on a plain-bold cell and
-/// multiplies its foreground by 0.7 — bold text renders DIMMER here, not
-/// brighter. That predates this change; it is reproduced verbatim rather
-/// than quietly corrected, since fixing it is a visible change of its own.
+/// ITALIC is deliberately absent: this renderer never reads it (there is one
+/// `FontId` for the whole grid), so breaking a run on it would fragment runs
+/// without changing a single pixel.
+/// Flags drawn as shapes of their own, on top of the colours.
+const STYLE_FLAGS: cell::Flags =
+    cell::Flags::BOLD.union(cell::Flags::ALL_UNDERLINES).union(cell::Flags::STRIKEOUT);
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct RunCell {
     column: usize,
@@ -394,6 +390,8 @@ struct RunCell {
     bg: egui::Color32,
     /// A hovered-hyperlink underline segment is drawn beneath this cell.
     underline: bool,
+    /// The flags in [`STYLE_FLAGS`] this cell carries.
+    style: cell::Flags,
     /// False ⇒ this cell must be drawn by the per-cell path. See
     /// [`cell_is_runnable`].
     runnable: bool,
@@ -403,8 +401,8 @@ struct RunCell {
 /// neighbours. Everything excluded here keeps the exact per-cell code it had
 /// before coalescing existed:
 ///
-/// * the cursor cell — it paints an extra rect and, in `APP_CURSOR` mode,
-///   swaps fg/bg for its glyph only;
+/// * the cursor cell — it paints the cursor, and under a block its glyph
+///   takes the background colour;
 /// * cells carrying zero-width combining marks — the Thai mark-lifting logic
 ///   (`thai_mark_stack_slots`) appends marks to the cell's own string and
 ///   pen-positions lifted ones off the base glyph's advance; none of that
@@ -445,11 +443,15 @@ fn run_cell(
 ) -> RunCell {
     let mut fg = raw_fg;
     let mut bg = raw_bg;
-    if flags.intersects(cell::Flags::DIM | cell::Flags::DIM_BOLD) {
+    // Not `DIM_BOLD`: that is `DIM | BOLD`, and would dim plain bold text.
+    if flags.contains(cell::Flags::DIM) {
         fg = fg.linear_multiply(0.7);
     }
     if flags.contains(cell::Flags::INVERSE) || is_selected {
         std::mem::swap(&mut fg, &mut bg);
+    }
+    if flags.contains(cell::Flags::HIDDEN) {
+        fg = bg;
     }
     RunCell {
         column: point.column.0,
@@ -457,6 +459,7 @@ fn run_cell(
         fg,
         bg,
         underline: is_hyperlink,
+        style: flags.intersection(STYLE_FLAGS),
         // A TRANSLUCENT background cannot be coalesced, and the reason is
         // subtle enough to be worth spelling out. `linear_multiply` scales
         // premultiplied alpha along with the colour channels, so DIM does not
@@ -494,6 +497,7 @@ fn joins_run(prev: &RunCell, next: &RunCell) -> bool {
         && next.fg == prev.fg
         && next.bg == prev.bg
         && next.underline == prev.underline
+        && next.style == prev.style
 }
 
 /// pTerminal perf delta: how many shapes the last rendered frame emitted,
@@ -530,6 +534,54 @@ pub(crate) mod shape_stats {
             );
         }
     }
+}
+
+/// Draws the underline and strikeout of `style` across `span` points from
+/// `x`. Curly, dotted and dashed underlines are drawn as a plain one.
+fn paint_decorations(
+    style: cell::Flags,
+    x: f32,
+    y: f32,
+    span: f32,
+    cell_height: f32,
+    fg: egui::Color32,
+    pixels_per_point: f32,
+    shapes: &mut Vec<Shape>,
+) {
+    let px = 1.0 / pixels_per_point;
+    let width = px * (cell_height * pixels_per_point / 16.0).round().max(1.0);
+    let mut line = |bottom: f32| {
+        let y = ((bottom - width) * pixels_per_point).round() * px + width / 2.0;
+        shapes.push(Shape::LineSegment {
+            points: [Pos2::new(x, y), Pos2::new(x + span, y)],
+            stroke: Stroke::new(width, fg).into(),
+        });
+    };
+    if style.intersects(cell::Flags::ALL_UNDERLINES) {
+        line(y + cell_height);
+    }
+    if style.contains(cell::Flags::DOUBLE_UNDERLINE) {
+        line(y + cell_height - 2.0 * width);
+    }
+    if style.contains(cell::Flags::STRIKEOUT) {
+        line(y + cell_height * 0.58);
+    }
+}
+
+/// Emboldens the text shapes from `from` on by drawing each again one stroke
+/// to the right. The bundled font has no bold face.
+fn embolden(shapes: &mut Vec<Shape>, from: usize, font_size: f32, pixels_per_point: f32) {
+    let dx = (font_size * pixels_per_point * 0.04).round().max(1.0) / pixels_per_point;
+    let doubled: Vec<Shape> = shapes[from..]
+        .iter()
+        .filter(|s| matches!(s, Shape::Text(_)))
+        .map(|s| {
+            let mut s = s.clone();
+            s.translate(Vec2::new(dx, 0.0));
+            s
+        })
+        .collect();
+    shapes.extend(doubled);
 }
 
 /// pTerminal perf delta: the per-frame constants a coalesced run needs, so
@@ -627,6 +679,9 @@ impl RunPainter<'_> {
             });
         }
 
+        let ppp = self.fonts.pixels_per_point();
+        paint_decorations(first.style, x0, y, span, self.cell_height, first.fg, ppp, shapes);
+
         // Blanks carry no ink and the per-cell path skipped them outright, so
         // trimming the run down to its real glyphs changes nothing on screen
         // — but it keeps whole runs of indentation and right-padding out of
@@ -645,6 +700,7 @@ impl RunPainter<'_> {
             first.fg,
             self.geom.letter_spacing,
         ));
+        let from = shapes.len();
         shapes.push(Shape::galley(
             Pos2::new(
                 x0 + self.cell_width * lead as f32 + self.geom.origin_dx,
@@ -653,6 +709,9 @@ impl RunPainter<'_> {
             galley,
             first.fg,
         ));
+        if first.style.contains(cell::Flags::BOLD) {
+            embolden(shapes, from, self.font_id.size, ppp);
+        }
     }
 }
 
@@ -804,7 +863,10 @@ fn emit_grid_shapes_cached(
         let mut key = Fx::new();
         key.add(content.row_version(row));
         if content.cursor_point.line.0 == line {
-            key.add(1).add(content.cursor_point.column.0 as u64).add(cursor_color);
+            key.add(1)
+                .add(content.cursor_point.column.0 as u64)
+                .add(cursor_color)
+                .add(content.drawn_cursor() as u64);
         }
         if let Some(sel) = &content.selectable_range {
             if sel.start.line.0 <= line && line <= sel.end.line.0 {
@@ -864,8 +926,7 @@ fn emit_cells_shapes<'c>(
 ) {
     let cell_height = content.terminal_size.cell_height as f32;
     let cell_width = content.terminal_size.cell_width as f32;
-    let is_app_cursor_mode =
-        content.terminal_mode.contains(TermMode::APP_CURSOR);
+    let cursor_shape = content.drawn_cursor();
     let display_offset = content.display_offset as i32;
 
     let run_painter = geom.map(|geom| RunPainter {
@@ -900,7 +961,7 @@ fn emit_cells_shapes<'c>(
             continue;
         }
 
-        let is_cursor = content.cursor_point == *point;
+        let is_cursor = cursor_shape != CursorShape::Hidden && content.cursor_point == *point;
         let is_selected =
             content.selectable_range.is_some_and(|r| r.contains(*point));
         let is_hovered_hyperling =
@@ -980,22 +1041,32 @@ fn emit_cells_shapes<'c>(
         // Handle cursor rendering
         if is_cursor {
             let cursor_color = theme.get_color(content.cursor.fg);
-            shapes.push(Shape::Rect(RectShape::filled(
-                Rect::from_min_size(
-                    Pos2::new(x, y),
-                    Vec2::new(cell_width, cell_height),
-                ),
-                CornerRadius::default(),
-                cursor_color,
-            )));
+            let cell = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_width, cell_height));
+            let line = (cell_height / 10.0).round().max(1.0);
+            let mut fill = |rect| shapes.push(Shape::Rect(RectShape::filled(rect, CornerRadius::ZERO, cursor_color)));
+            match cursor_shape {
+                CursorShape::Block => {
+                    fill(cell);
+                    if bg != cursor_color {
+                        fg = bg;
+                    }
+                },
+                CursorShape::Beam => fill(cell.with_max_x(x + line)),
+                CursorShape::Underline => fill(cell.with_min_y(y + cell_height - line)),
+                CursorShape::HollowBlock => shapes.push(Shape::rect_stroke(
+                    cell,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, cursor_color),
+                    egui::StrokeKind::Inside,
+                )),
+                CursorShape::Hidden => {},
+            }
         }
+
+        paint_decorations(rc.style, x, y, cell_width, cell_height, fg, fonts.pixels_per_point(), shapes);
 
         // Draw text content
         if cell.c != ' ' && cell.c != '\t' {
-            if is_cursor && is_app_cursor_mode {
-                // Was `swap(&mut fg, &mut bg)`; only `fg` is read below.
-                fg = bg;
-            }
             // Box drawing, blocks and braille are drawn as geometry so they
             // tile seamlessly (`crate::sprite`); everything else is text.
             let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_width, cell_height));
@@ -1012,6 +1083,7 @@ fn emit_cells_shapes<'c>(
                 shapes.push(shape);
                 continue;
             }
+            let from = shapes.len();
             paint_cell_text(
                 fonts,
                 font_id,
@@ -1023,6 +1095,9 @@ fn emit_cells_shapes<'c>(
                 fg,
                 shapes,
             );
+            if rc.style.contains(cell::Flags::BOLD) {
+                embolden(shapes, from, font_id.size, fonts.pixels_per_point());
+            }
         }
     }
 
@@ -1757,6 +1832,7 @@ impl<'a> TerminalView<'a> {
         // computed against this frame's snapshot, then re-borrow the
         // content immutably for the render loop.
         self.backend.sync();
+        self.backend.set_focused(self.has_focus && layout.ctx.input(|i| i.focused));
         let ghost = self.ghost(state);
         let (content, row_cache) = self.backend.content_and_row_cache();
         let layout_min = layout.rect.min;
@@ -2803,6 +2879,18 @@ mod input_bytes_tests {
         );
     }
 
+    #[test]
+    fn programs_control_the_cursor() {
+        let mut rig = Rig::new(964);
+        let mut after = |out: &str| {
+            rig.backend.feed(out);
+            rig.backend.last_content().drawn_cursor()
+        };
+        assert_eq!(after("\x1b[?25l"), CursorShape::Hidden);
+        assert_eq!(after("\x1b[?25h\x1b[5 q"), CursorShape::Beam);
+        assert_eq!(after("\x1b[2 q"), CursorShape::Block);
+    }
+
     /// The autoscroll of a selection dragged past an edge used to type arrow
     /// keys into full-screen apps.
     #[test]
@@ -3169,6 +3257,7 @@ mod run_coalescing_tests {
         s.push_str("\u{250c}\u{2500}\u{2500}\u{2510} box drawing \u{2502}\r\n");
         s.push_str("\x1b[7minverse span\x1b[0m normal \x1b[2mdim span\x1b[0m\r\n");
         s.push_str("\x1b[1mbold span\x1b[0m tail\r\n");
+        s.push_str("\x1b[4munder line\x1b[0m \x1b[9mstruck\x1b[0m \x1b[1;4:2mbold double\x1b[0m \x1b[4;1mก้\x1b[0m\r\n");
         s.push_str("trailing spaces here        \r\n");
         s.push_str("\x1b[44mblue bg run\x1b[0m\r\n");
         s
@@ -3613,6 +3702,67 @@ mod run_coalescing_tests {
         }
     }
 
+    fn text_shapes(shapes: &[Shape]) -> usize {
+        shapes.iter().filter(|s| matches!(s, Shape::Text(_))).count()
+    }
+
+    #[test]
+    fn styles_are_drawn() {
+        let lines = |ansi: &str| {
+            paint_both(&render_content(ansi), 1.0).1.iter().filter(|s| matches!(s, Shape::LineSegment { .. })).count()
+        };
+        assert_eq!(lines("plain"), 0);
+        assert_eq!(lines("\x1b[4munder"), 1);
+        assert_eq!(lines("\x1b[4:3mcurly"), 1);
+        assert_eq!(lines("\x1b[4:2mdouble"), 2);
+        assert_eq!(lines("\x1b[9mstruck"), 1);
+
+        let texts = |ansi: &str| text_shapes(&paint_both(&render_content(ansi), 1.0).1);
+        assert_eq!(texts("\x1b[1mbold"), 2 * texts("bold"));
+    }
+
+    /// The cursor's own shapes, drawn over the `x` of a one-character screen,
+    /// and the colour of that `x`.
+    fn cursor_over_x(shape: CursorShape, unfocused: bool) -> (Vec<RectShape>, egui::Color32) {
+        let mut content = render_content("x\r");
+        content.cursor_shape = shape;
+        content.unfocused = unfocused;
+        let shapes = paint_both(&content, 1.0).1;
+        let rects = shapes.iter().filter_map(|s| if let Shape::Rect(r) = s { Some(r.clone()) } else { None });
+        let ink = shapes.iter().find_map(|s| if let Shape::Text(t) = s { Some(t.fallback_color) } else { None });
+        (rects.collect(), ink.expect("the x must be drawn"))
+    }
+
+    #[test]
+    fn the_cursor_takes_the_shape_the_program_asked_for() {
+        let theme = &*DEFAULT_THEME;
+        let fg = theme.get_color(Color::Named(NamedColor::Foreground));
+        let bg = theme.get_color(Color::Named(NamedColor::Background));
+
+        let (rects, ink) = cursor_over_x(CursorShape::Block, false);
+        assert_eq!((rects[0].fill, rects[0].rect.width()), (fg, CELL_W as f32));
+        assert_eq!(ink, bg, "the character under a block must stay readable");
+
+        let (rects, ink) = cursor_over_x(CursorShape::Beam, false);
+        assert!(rects[0].rect.width() < CELL_W as f32 / 2.0 && ink == fg);
+        let (rects, ink) = cursor_over_x(CursorShape::Underline, false);
+        assert!(rects[0].rect.height() < CELL_H as f32 / 2.0 && ink == fg);
+        let (rects, ink) = cursor_over_x(CursorShape::Block, true);
+        assert!(rects[0].fill == egui::Color32::TRANSPARENT && ink == fg);
+
+        assert!(cursor_over_x(CursorShape::Hidden, false).0.is_empty());
+        assert!(cursor_over_x(CursorShape::Hidden, true).0.is_empty());
+    }
+
+    #[test]
+    fn moving_focus_repaints_the_cursor_row_from_the_cache() {
+        let mut content = render_content("a\r\nb");
+        let mut cache = RowShapeCache::default();
+        paint_cached(&mut cache, &content);
+        content.unfocused = true;
+        assert_eq!(paint_cached(&mut cache, &content), 1);
+    }
+
     /// A hovered hyperlink and an active selection both change per-cell
     /// render state mid-row, so they exercise run splitting at both ends of
     /// a span as well as the coalesced underline.
@@ -3985,17 +4135,29 @@ mod run_split_tests {
         assert!(joins_run(&inv0, &inv));
     }
 
-    /// BOLD is in this list, not in `unrendered_flags_do_not_break_the_run`,
-    /// and that is not a mistake: alacritty's `DIM_BOLD` is the compound
-    /// mask `DIM | BOLD`, so the renderer's `intersects(DIM | DIM_BOLD)`
-    /// dims plain-bold cells as well. Whether or not that is what upstream
-    /// meant, it is what the pixels do, so a run must break on it.
     #[test]
-    fn dim_breaks_the_run() {
-        for dim in [Flags::DIM, Flags::DIM_BOLD, Flags::BOLD] {
-            let d = styled(1, 'a', dim, false, false, false);
-            assert!(!joins_run(&plain(0), &d), "{dim:?} must break the run");
+    fn drawn_styles_break_the_run() {
+        for f in [
+            Flags::DIM,
+            Flags::DIM_BOLD,
+            Flags::BOLD,
+            Flags::UNDERLINE,
+            Flags::DOUBLE_UNDERLINE,
+            Flags::UNDERCURL,
+            Flags::STRIKEOUT,
+            Flags::HIDDEN,
+        ] {
+            let d = styled(1, 'a', f, false, false, false);
+            assert!(!joins_run(&plain(0), &d), "{f:?} must break the run");
+            assert!(joins_run(&styled(0, 'a', f, false, false, false), &d), "{f:?} must join itself");
         }
+    }
+
+    #[test]
+    fn bold_keeps_the_text_colour_and_dim_fades_it() {
+        assert_eq!(styled(0, 'a', Flags::BOLD, false, false, false).fg, FG);
+        assert_ne!(styled(0, 'a', Flags::DIM, false, false, false).fg, FG);
+        assert_ne!(styled(0, 'a', Flags::DIM_BOLD, false, false, false).fg, FG);
     }
 
     #[test]
@@ -4045,16 +4207,12 @@ mod run_split_tests {
         assert!(joins_run(&link0, &link));
     }
 
-    /// ITALIC/UNDERLINE/STRIKEOUT are never read by this renderer (one
-    /// `FontId` for the whole grid, no decoration drawing outside the
-    /// hyperlink hover), so breaking on them would cost runs and change
-    /// nothing on screen. BOLD is NOT here — see `dim_breaks_the_run`.
+    /// ITALIC is never read by this renderer (one `FontId` for the whole
+    /// grid), so breaking on it would cost runs and change nothing on screen.
     #[test]
-    fn unrendered_flags_do_not_break_the_run() {
-        for f in [Flags::ITALIC, Flags::UNDERLINE, Flags::STRIKEOUT] {
-            let next = styled(1, 'a', f, false, false, false);
-            assert!(joins_run(&plain(0), &next), "{f:?} should not split");
-        }
+    fn italic_does_not_break_the_run() {
+        let next = styled(1, 'a', Flags::ITALIC, false, false, false);
+        assert!(joins_run(&plain(0), &next));
     }
 
     #[test]
