@@ -1,0 +1,28 @@
+[package]
+name = "pterminal-preview"
+# Placeholder — the app's real version lives only in the root `pterminal` package.
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+egui.workspace = true
+pterminal-core.workspace = true
+# Markdown text. 0.20 is the release written against egui 0.31, and it reads
+# markdown with pulldown-cmark 0.12, so `doc.rs` splits with the same parser.
+# No default features: they load images by URL from inside the text.
+egui_commonmark = { version = "0.20.0", default-features = false, features = ["pulldown_cmark"] }
+pulldown-cmark = { version = "0.12", default-features = false }
+# Mermaid to SVG in pure Rust. (Tern uses `merman`, which needs a newer rustc.)
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+# 0.45 shares tiny-skia 0.11 with `pterminal-term`.
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+# TeX math to SVG; carries KaTeX's fonts, see THIRD-PARTY-NOTICES.txt.
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+
+[dev-dependencies]
+tempfile.workspace = true

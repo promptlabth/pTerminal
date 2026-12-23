@@ -66,6 +66,7 @@ See the [User Guide](docs/GUIDE.md) in this repository. It covers:
 - [Messaging](docs/GUIDE.md#messaging) between agents
 - [Orchestrator](docs/GUIDE.md#orchestrator) and [subagent tabs](docs/GUIDE.md#subagent-tabs)
 - [File editor](docs/GUIDE.md#file-editor)
+- [Drawn answers and previews](docs/GUIDE.md#drawn-answers-and-previews): Mermaid diagrams, math, diffs and images
 - [Terminal shortcuts and mouse](docs/GUIDE.md#terminal-shortcuts--mouse) and [keys](docs/GUIDE.md#keys)
 
 ## Contributing and Developing

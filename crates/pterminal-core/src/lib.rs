@@ -25,6 +25,7 @@
 //! orchestrator directory on disk (guarded by the binary's
 //! `test_support::lock_orchestrator_dir`) stay in the binary with that lock.
 
+pub mod answers;
 pub mod commands;
 pub mod crash;
 pub mod git;
