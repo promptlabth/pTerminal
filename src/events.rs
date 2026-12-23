@@ -251,6 +251,7 @@ impl PtApp {
         // N session-id updates landing in the same frame cost one
         // `state.json` write, not N.
         let mut session_changed = false;
+        let mut needs_attention = false;
         // Tab ids whose armed handoff saw its Stop event this frame —
         // resolved after the loop (`finish_handoff` needs `&mut self`).
         let mut handoff_fired: Vec<u64> = Vec::new();
@@ -378,6 +379,7 @@ impl PtApp {
                                 status,
                                 std::time::SystemTime::now(),
                             );
+                            needs_attention |= new_status == AgentStatus::NeedsYou && tab.status != new_status;
                             tab.status = new_status;
                             tab.last_activity = new_last_activity;
                             if let Some(sid) = hooks::latest_session_id(&records) {
@@ -439,6 +441,11 @@ impl PtApp {
                     }
                 }
             }
+        }
+        if needs_attention && ctx.input(|i| i.viewport().focused) == Some(false) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
         }
         if session_changed {
             self.persist();
@@ -723,6 +730,30 @@ mod tests {
         assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::NeedsYou, "a new question must count");
         feed_events(&mut app, &ctx, dir.path(), 90_800, "StopFailure\n");
         assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::Idle);
+
+        exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+    }
+
+    #[test]
+    fn an_unfocused_window_asks_for_attention_once_per_question() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = watched_app(&ctx, dir.path(), &[(90_810, AgentStatus::Working)]);
+
+        let mut requests = |focused: bool, lines: &str| {
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+            let out = ctx.run(input, |ctx| feed_events(&mut app, ctx, dir.path(), 90_810, lines));
+            out.viewport_output
+                .values()
+                .flat_map(|v| &v.commands)
+                .filter(|c| matches!(c, egui::ViewportCommand::RequestUserAttention(_)))
+                .count()
+        };
+        assert_eq!(requests(false, "Notification\n"), 1);
+        assert_eq!(requests(false, "Notification\n"), 0, "still the same wait");
+        assert_eq!(requests(false, "Stop\n"), 0);
+        assert_eq!(requests(true, "Notification\n"), 0, "the user is already here");
 
         exit_and_drain(&mut app.workspaces[0].tabs[0].term);
     }

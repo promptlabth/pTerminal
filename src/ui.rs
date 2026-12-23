@@ -14,6 +14,25 @@ use crate::term::TabKind;
 use eframe::egui;
 use std::path::PathBuf;
 
+/// A sidebar row's text: `head`, then how many agents need the user (in the
+/// NeedsYou amber, absent when none), then `tail`.
+fn workspace_label(ui: &egui::Ui, head: &str, waiting: usize, tail: &str) -> egui::text::LayoutJob {
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |s: &str, color| {
+        job.append(s, 0.0, egui::TextFormat { font_id: font_id.clone(), color, ..Default::default() });
+    };
+    // PLACEHOLDER takes the widget's own color, so the rest of a selected or
+    // hovered row looks as before.
+    add(head, egui::Color32::PLACEHOLDER);
+    if waiting > 0 {
+        let (marker, amber) = PtApp::glyph(AgentStatus::NeedsYou);
+        add(&format!("  {marker} {waiting}"), amber);
+    }
+    add(tail, egui::Color32::PLACEHOLDER);
+    job
+}
+
 impl PtApp {
     /// The left "WORKSPACES" sidebar: one row per workspace (plus kept-
     /// worktree sub-rows and the "+ workspace" button). `dialog_open` is
@@ -36,6 +55,7 @@ impl PtApp {
             // needs a mutable borrow of this local, not of `self`.
             let mut close_ws_clicked: Option<CloseWsDraft> = None;
             for (i, ws) in self.workspaces.iter().enumerate() {
+                let waiting = ws.tabs.iter().filter(|t| t.status == AgentStatus::NeedsYou).count();
                 if ws.meta.is_orchestrator {
                     // Task 2 (editor-orchestrator): distinct rendering, and
                     // deliberately no `.context_menu` attached below — this
@@ -63,7 +83,8 @@ impl PtApp {
                     // first, so unlike ">"/"[wt]"/"[e]" there's no ASCII
                     // substitute needed — confirmed rendering correctly live
                     // afterward (`orch-1-fresh-launch-orchestrator-active.png`).
-                    let label = format!("{} Orchestrator", if i == self.active_ws { ">" } else { " " });
+                    let head = format!("{} Orchestrator", if i == self.active_ws { ">" } else { " " });
+                    let label = workspace_label(ui, &head, waiting, "");
                     let row_resp = ui.selectable_label(i == self.active_ws, label);
                     row_resp.context_menu(|ui| {
                         ui.label("Start a new orchestrator session with:");
@@ -84,17 +105,16 @@ impl PtApp {
                     .tabs
                     .iter()
                     .fold((0.0, 0), |(c, m), t| (c + t.cpu, m + t.mem));
-                let label = format!(
-                    "{} {}\n   {} agents  {:.1}G {:>3.0}%",
+                let head = format!(
+                    "{} {}",
                     // ">" not "▸": same font-coverage rule as `glyph` — the
                     // triangle rendered as a tofu box on Windows (seen live
                     // in the sidebar, screenshot `fr-1-glyphs.png`).
                     if i == self.active_ws { ">" } else { " " },
                     ws.meta.name,
-                    agent_count,
-                    mem as f64 / 1e9,
-                    cpu,
                 );
+                let stats = format!("\n   {} agents  {:.1}G {:>3.0}%", agent_count, mem as f64 / 1e9, cpu);
+                let label = workspace_label(ui, &head, waiting, &stats);
                 let row_resp = ui.selectable_label(i == self.active_ws, label);
                 if row_resp.clicked() {
                     clicked = Some(i);
@@ -788,7 +808,7 @@ impl PtApp {
                 }
             }
             ui.centered_and_justified(|ui| {
-                ui.label("Ctrl+T — new tab    Ctrl+Tab — cycle    F2 — shared context");
+                ui.label("Ctrl+T — new tab    Ctrl+Tab — cycle    Ctrl+Shift+J — next agent that needs you    F2 — shared context");
             });
         });
     }

@@ -358,4 +358,5 @@ whatever the running program itself does with your input:
 
 ## Keys
 Ctrl+T new tab · Ctrl+W close · Ctrl+Tab cycle · Ctrl+1..9 jump · F2 shared context ·
-Ctrl+O open file · Ctrl+S save file
+Ctrl+O open file · Ctrl+S save file · Ctrl+Shift+J go to the agent that has needed you
+longest, in any workspace (again for the next one)

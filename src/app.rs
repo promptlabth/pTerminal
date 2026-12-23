@@ -537,7 +537,7 @@ impl PtApp {
             || self.closing_editor.is_some()
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context) {
+    pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) {
         // A dialog (error / new-tab / close tab / close workspace) owns the
         // keyboard while it's open: without this guard, a repeated Ctrl+T
         // would silently replace a half-filled `new_tab` draft, and Ctrl+W
@@ -552,6 +552,12 @@ impl PtApp {
         // joins it too, for the same reason as `closing_ws`.
         if self.dialog_open() {
             return;
+        }
+        // First: `consume_key` ignores extra modifiers, so the plain Ctrl
+        // chords below would match some Ctrl+Shift ones. In a terminal
+        // Ctrl+Shift+J is the same byte as Ctrl+J, which still gets through.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::J)) {
+            self.jump_to_waiting_tab();
         }
         let (t, w, cycle, open_file, save_file) = ctx.input_mut(|i| {
             (

@@ -20,6 +20,7 @@
 //! through `arm_claim` here.
 
 use crate::app::PtApp;
+use crate::hooks::AgentStatus;
 use crate::shared_ctx;
 use crate::state;
 use crate::term::{self, TabKind};
@@ -504,6 +505,31 @@ impl PtApp {
         }
     }
 
+    /// Shows the agent that has needed the user for the longest time, in any
+    /// workspace. The tab already on screen is skipped, so repeating it goes
+    /// round all of them.
+    pub(crate) fn jump_to_waiting_tab(&mut self) {
+        let shown = self
+            .workspaces
+            .get(self.active_ws)
+            .filter(|ws| ws.active_editor.is_none())
+            .map(|ws| (self.active_ws, ws.active_tab));
+        let next = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .flat_map(|(wi, ws)| ws.tabs.iter().enumerate().map(move |(ti, t)| ((wi, ti), t)))
+            .filter(|(at, t)| t.status == AgentStatus::NeedsYou && Some(*at) != shown)
+            .min_by_key(|(_, t)| t.last_activity)
+            .map(|(at, _)| at);
+        if let Some((ws_idx, tab_idx)) = next {
+            self.active_ws = ws_idx;
+            self.workspaces[ws_idx].active_tab = tab_idx;
+            self.workspaces[ws_idx].active_editor = None;
+            self.selected_child = None;
+        }
+    }
+
     /// Step 5's "Close" button on the missing-dir banner: drops the
     /// placeholder tab outright, no merge/keep/discard worktree flow (the
     /// close dialog's, for a real tab) — there is nothing of the user's to
@@ -533,6 +559,46 @@ mod tests {
     use super::*;
     use crate::test_support::{app_with_tabs, bare_app, drain_to_exit, exit_and_drain};
     use crate::workspace::WsRt;
+
+    #[test]
+    fn ctrl_shift_j_goes_to_the_longest_waiting_agent_in_any_workspace() {
+        use crate::test_support::{agent_tab, ws_with_name};
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let spawn = |id: u64, status, waited: u64| {
+            let mut tab = agent_tab(&ctx, id, dir.path(), &format!("agent-{id}"), status);
+            tab.last_activity = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000 - waited);
+            tab
+        };
+        let mut a = ws_with_name(dir.path().to_path_buf(), "a");
+        a.tabs = vec![spawn(90_700, AgentStatus::Working, 900), spawn(90_701, AgentStatus::NeedsYou, 10)];
+        let mut b = ws_with_name(dir.path().to_path_buf(), "b");
+        b.tabs = vec![spawn(90_702, AgentStatus::Idle, 800), spawn(90_703, AgentStatus::NeedsYou, 60)];
+        let mut app = bare_app(dir.path().to_path_buf(), vec![a, b], 0);
+        app.selected_child = Some((90_700, 0));
+
+        let press = |app: &mut PtApp| {
+            let event = egui::Event::Key {
+                key: egui::Key::J,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            };
+            let input = egui::RawInput { events: vec![event], ..Default::default() };
+            let _ = ctx.run(input, |ctx| app.shortcuts(ctx));
+            (app.active_ws, app.workspaces[app.active_ws].active_tab)
+        };
+        assert_eq!(press(&mut app), (1, 1));
+        assert!(app.selected_child.is_none());
+        assert_eq!(press(&mut app), (0, 1), "the tab on screen is skipped");
+        app.workspaces[1].tabs[1].status = AgentStatus::Working;
+        assert_eq!(press(&mut app), (0, 1), "nobody else waits");
+
+        for tab in app.workspaces.iter_mut().flat_map(|w| &mut w.tabs) {
+            exit_and_drain(&mut tab.term);
+        }
+    }
 
     /// Builds a `PtApp` with exactly one workspace/saved-tab and every other
     /// field set to the cheapest value that still type-checks —
