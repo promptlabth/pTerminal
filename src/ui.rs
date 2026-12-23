@@ -731,14 +731,16 @@ impl PtApp {
                     // no continuation character involved).
                     let shift_enter: &[u8] = if is_shell { b"`\r" } else { b"\n" };
                     let term_focused = focused;
-                    // A provider that only reports turn completion (Codex)
-                    // never flips itself to Working, so Enter in its
-                    // terminal resets the stale status instead
-                    // (`status_on_enter`; Claude's hooks make it `None`).
-                    if let Some(status) = tab.provider.status_on_enter() {
-                        if term_focused && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            tab.status = status;
-                        }
+                    let enter = term_focused
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.is_none());
+                    if enter {
+                        let status = crate::term::status_after_enter(tab.status, tab.provider);
+                        (tab.status, tab.last_activity) = crate::term::next_status_and_activity(
+                            tab.status,
+                            tab.last_activity,
+                            status,
+                            std::time::SystemTime::now(),
+                        );
                     }
                     let open_req = tab.term.ui(ui, term_focused, history, shift_enter); // only the ACTIVE tab renders — spec perf requirement
                     // Ctrl+click on a file path in the terminal (see the

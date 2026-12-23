@@ -33,6 +33,9 @@ fn build_line(event: &str, payload: &str) -> String {
         if let Some(tp) = v.get("transcript_path").and_then(|x| x.as_str()) {
             obj.insert("transcript_path".to_string(), serde_json::json!(tp));
         }
+        if let Some(kind) = v.get("notification_type").and_then(|x| x.as_str()) {
+            obj.insert("notification_type".to_string(), serde_json::json!(kind));
+        }
 
         let tool_input = v.get("tool_input");
         let desc = tool_input
@@ -108,6 +111,13 @@ mod tests {
         assert_eq!(v["session_id"], "abc123");
         assert_eq!(v["transcript_path"], "C:\\Users\\x\\.claude\\projects\\p\\abc123.jsonl");
         assert_eq!(v["tool_desc"], "Run tests");
+    }
+
+    #[test]
+    fn notification_type_is_forwarded() {
+        let line = build_line("Notification", r#"{"message":"m","notification_type":"idle_prompt"}"#);
+        let v: serde_json::Value = serde_json::from_str(&line).expect("valid json line");
+        assert_eq!(v["notification_type"], "idle_prompt");
     }
 
     #[test]

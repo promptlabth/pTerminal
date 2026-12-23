@@ -344,12 +344,20 @@ impl PtApp {
                     // already have and returns the identical answer.
                     let contents = std::fs::read_to_string(&path).unwrap_or_default();
                     let records = hooks::parse_events(&contents);
-                    let status = hooks::status_from_records(&records);
                     for ws in &mut self.workspaces {
                         for tab in &mut ws.tabs {
                             if tab.id != id || tab.kind != TabKind::Agent {
                                 continue;
                             }
+                            // Only events not seen before may change the
+                            // status: re-deriving it from the whole file
+                            // would undo `status_after_enter` on the next
+                            // event that carries no status of its own.
+                            let unseen = &records[tab.events_seen.min(records.len())..];
+                            let status = match hooks::status_from_records(unseen) {
+                                AgentStatus::Unknown => tab.status,
+                                status => status,
+                            };
                             // Task 2 (richer live status): `last_activity`
                             // only advances to "now" when `status` actually
                             // differs from the tab's prior status — see
@@ -391,9 +399,8 @@ impl PtApp {
                             // is judged exactly once) decides the outcome.
                             // Deferred to after this loop — spawning the
                             // replacement tab needs `&mut self`.
-                            let seen = tab.events_seen.min(records.len());
                             if tab.handoff_armed.is_some()
-                                && records[seen..].iter().any(|r| r.event == "Stop")
+                                && unseen.iter().any(|r| matches!(r.event.as_str(), "Stop" | "StopFailure"))
                             {
                                 handoff_fired.push(tab.id);
                             }
@@ -617,7 +624,7 @@ impl PtApp {
 mod tests {
     use super::*;
     use crate::tabs::PendingClaim;
-    use crate::test_support::{app_with_tabs, bare_app, exit_and_drain, ws_with_name};
+    use crate::test_support::{agent_tab, app_with_tabs, bare_app, exit_and_drain, ws_with_name};
     use std::collections::HashSet;
 
     // ---- Task P4: per-frame housekeeping throttle -------------------------
@@ -657,6 +664,65 @@ mod tests {
              otherwise this test proves nothing"
         );
     }
+
+    /// Writes `lines` to tab `id`'s events file in the watched `dir` and runs
+    /// frames until the app has read them.
+    fn feed_events(app: &mut PtApp, ctx: &egui::Context, dir: &std::path::Path, id: u64, lines: &str) {
+        use std::io::Write;
+        let path = dir.join(format!("tab-{id}.events"));
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+        f.write_all(lines.as_bytes()).unwrap();
+        drop(f);
+        let want = hooks::parse_events(&std::fs::read_to_string(&path).unwrap()).len();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            app.drain_events(ctx);
+            let tab = app.workspaces.iter().flat_map(|w| &w.tabs).find(|t| t.id == id).unwrap();
+            if tab.events_seen == want {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "events never reached the app");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// An app with one agent tab per `(id, status)`, watching `dir` for
+    /// their events files.
+    fn watched_app(ctx: &egui::Context, dir: &std::path::Path, tabs: &[(u64, AgentStatus)]) -> PtApp {
+        let tabs = tabs
+            .iter()
+            .map(|&(id, status)| agent_tab(ctx, id, dir, &format!("agent-{id}"), status))
+            .collect();
+        let mut app = app_with_tabs(dir.to_path_buf(), dir.to_path_buf(), tabs);
+        let (w, rx, skipped) = crate::watcher::spawn_watcher(vec![dir.to_path_buf()]).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        app.watcher = Some((w, rx));
+        app
+    }
+
+    #[test]
+    fn an_answered_agent_stays_working_through_later_statusless_events() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = watched_app(&ctx, dir.path(), &[(90_800, AgentStatus::Unknown)]);
+
+        feed_events(&mut app, &ctx, dir.path(), 90_800, "UserPromptSubmit\nNotification\n");
+        assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::NeedsYou);
+
+        let tab = &mut app.workspaces[0].tabs[0];
+        tab.status = term::status_after_enter(tab.status, tab.provider);
+        assert_eq!(tab.status, AgentStatus::Working);
+
+        feed_events(&mut app, &ctx, dir.path(), 90_800, "SubagentStop\n");
+        assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::Working, "the old Notification must not count twice");
+        feed_events(&mut app, &ctx, dir.path(), 90_800, "Notification\n");
+        assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::NeedsYou, "a new question must count");
+        feed_events(&mut app, &ctx, dir.path(), 90_800, "StopFailure\n");
+        assert_eq!(app.workspaces[0].tabs[0].status, AgentStatus::Idle);
+
+        exit_and_drain(&mut app.workspaces[0].tabs[0].term);
+    }
+
     // --- wave 2: sampler cadence policy --------------------------------------
 
     /// The cadence policy end to end through `drain_events`: no tabs →

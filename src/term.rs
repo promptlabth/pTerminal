@@ -775,6 +775,16 @@ impl Tab {
     }
 }
 
+/// The status a tab takes when the user presses Enter in it: an agent that
+/// was waiting for an answer has it now and works on. No hook reports that,
+/// so without this the tab stays amber until the turn's `Stop`.
+pub fn status_after_enter(status: AgentStatus, provider: crate::provider::AgentProvider) -> AgentStatus {
+    match status {
+        AgentStatus::NeedsYou => AgentStatus::Working,
+        _ => provider.status_on_enter().unwrap_or(status),
+    }
+}
+
 /// Decides the `(status, last_activity)` pair to store back onto a tab,
 /// given its PRIOR `(status, last_activity)` and a freshly parsed `status`
 /// (Task 2: richer live status). Called from `PtApp::drain_events` right
@@ -935,6 +945,7 @@ mod tests {
             session_id: None,
             tool_desc: tool_desc.map(str::to_string),
             transcript_path: None,
+            notification_type: None,
         }
     }
 
