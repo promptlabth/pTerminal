@@ -68,6 +68,22 @@ pub struct Workspace {
     pub is_orchestrator: bool,
 }
 
+/// A message accepted from a `messages.jsonl` whose Enter has not been sent
+/// to its tab yet. Saved, because the workspace's `msg_offset` has already
+/// moved past it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct QueuedMessage {
+    pub tab_id: u64,
+    pub text: String,
+    /// The text is in the tab's input box and waits for its Enter.
+    #[serde(skip)]
+    pub typed: bool,
+    /// Earliest time to type it, so it does not run into the Enter of the
+    /// message before it.
+    #[serde(skip)]
+    pub not_before: Option<std::time::Instant>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct AppState {
     #[serde(default)]
@@ -76,6 +92,8 @@ pub struct AppState {
     pub next_tab_id: u64,
     #[serde(default)]
     pub active_ws: usize,
+    #[serde(default)]
+    pub queued_messages: Vec<QueuedMessage>,
 }
 
 /// The state directory: `PTERMINAL_STATE_DIR` when set to an absolute path
@@ -275,6 +293,7 @@ mod tests {
             }],
             next_tab_id: 2,
             active_ws: 0,
+            queued_messages: vec![],
         };
         save(base, &st).unwrap();
         let (loaded, err) = load(base);
@@ -355,6 +374,7 @@ mod tests {
             }],
             next_tab_id: 7,
             active_ws: 0,
+            queued_messages: vec![QueuedMessage { tab_id: 1, text: "hi".into(), typed: false, not_before: None }],
         };
         save(dir.path(), &s).unwrap();
         let (loaded, msg) = load(dir.path());
@@ -502,6 +522,7 @@ mod tests {
             }],
             next_tab_id: 1,
             active_ws: 0,
+            queued_messages: vec![],
         };
         save(dir.path(), &s).unwrap();
         let (loaded, msg) = load(dir.path());

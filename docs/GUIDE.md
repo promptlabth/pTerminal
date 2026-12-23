@@ -201,7 +201,10 @@ the target's own terminal — not a passive inbox the target has to poll.
   against that workspace's agent tab titles; on a match, the message is typed into the
   target's PTY as one line, `[message from <from>] <text>`, multi-line text flattened to a
   single line. A busy target just receives it queued for whenever it's next ready to read
-  input. An unknown or exited target, or a malformed line, is never silently dropped — it's
+  input. Messages wait, in order, while the target **needs you** (an Enter could approve a
+  permission dialog) or while you have **unsent text** in it; the tab shows `[N held]`.
+  Unsent text stops holding them two minutes after your last keystroke. Held messages
+  survive a restart; closing the tab drops them with a notice. An unknown or exited target, or a malformed line, is never silently dropped — it's
   surfaced once via the error banner instead.
 
 ## File editor

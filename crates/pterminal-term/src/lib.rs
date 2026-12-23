@@ -153,12 +153,15 @@ mod font;
 mod emoji;
 mod shaping;
 mod sprite;
+// Unsent user input per terminal (not upstream code).
+mod draft;
 // pTerminal's own per-tab wrapper (not upstream code) — see the crate doc.
 mod tab_term;
 mod theme;
 mod types;
 mod view;
 
+pub use draft::Draft;
 pub use tab_term::{SCROLLBACK_LINES, TabTerm};
 
 pub use backend::settings::BackendSettings;

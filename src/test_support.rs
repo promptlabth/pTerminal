@@ -99,6 +99,7 @@ pub(crate) fn bare_app(base: PathBuf, workspaces: Vec<WsRt>, active_ws: usize) -
         partial_pending: HashSet::new(),
         selected_child: None,
         pending_submit: Vec::new(),
+        message_queue: Vec::new(),
         // tests never talk to the network: no check, no notice, no download
         update_check: None,
         update_available: None,

@@ -86,6 +86,8 @@ pub struct TerminalBackend {
     /// pTerminal perf delta: last frame's shapes per viewport row
     /// (`view::RowShapeCache`), kept with the terminal they were built from.
     row_cache: crate::view::RowShapeCache,
+    /// pTerminal delta: what the user typed and has not sent, see `draft.rs`.
+    pub(crate) draft: crate::Draft,
 }
 
 impl TerminalBackend {
@@ -138,6 +140,7 @@ impl TerminalBackend {
             snapshot,
             links: LinkDetector::new(spawn_cwd),
             row_cache: Default::default(),
+            draft: Default::default(),
         })
     }
 
@@ -171,6 +174,7 @@ impl TerminalBackend {
         let mut term = term.lock();
         match cmd {
             BackendCommand::Write(input) => {
+                self.draft.observe(&input, std::time::Instant::now());
                 self.pty.write(input);
                 term.scroll_display(Scroll::Bottom);
             },

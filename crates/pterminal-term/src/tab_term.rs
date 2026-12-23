@@ -357,8 +357,21 @@ impl TabTerm {
     /// see `PtApp::pending_submit` / `SUBMIT_DELAY` in `app.rs`, which is
     /// the only supported way to submit programmatically delivered text.
     pub fn write_input(&mut self, text: &str) {
+        let draft = self.backend.draft;
         self.backend
             .process_command(BackendCommand::Write(text.as_bytes().to_vec()));
+        self.backend.draft = draft;
+    }
+
+    /// The user's own unsent input in this terminal.
+    pub fn draft(&self) -> crate::Draft {
+        self.backend.draft
+    }
+
+    /// Overrides what [`TabTerm::draft`] tracked, for input the caller knows
+    /// did not go to (or has left) the child's input box.
+    pub fn set_draft(&mut self, draft: crate::Draft) {
+        self.backend.draft = draft;
     }
 }
 
@@ -443,6 +456,26 @@ mod tests {
             "child never exited"
         );
         assert_eq!(std::fs::read_to_string(&out).unwrap_or_default(), want);
+    }
+
+    #[test]
+    fn only_the_users_own_input_makes_a_draft() {
+        let ctx = egui::Context::default();
+        let (program, args) = interactive();
+        let mut term = TabTerm::spawn(&ctx, 1, program, &args, root()).expect("spawn shell");
+        term.write_input("typed by the app");
+        assert!(term.draft().since().is_none());
+        term.paste_str("typed by the user");
+        assert!(term.draft().since().is_some());
+        term.write_input("\r");
+        assert!(term.draft().since().is_some(), "the app's own Enter must not end the user's draft");
+        term.paste_str("\r");
+        assert!(term.draft().since().is_none());
+        term.write_input("exit\r");
+        assert!(wait_for(|| {
+            term.poll();
+            term.exited().is_some()
+        }));
     }
 
     /// The PTY pipeline must not depend on rendering: `ui()` is never called

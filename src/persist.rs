@@ -190,6 +190,7 @@ impl PtApp {
             workspaces: self.workspaces.iter().map(|w| w.meta.clone()).collect(),
             next_tab_id: self.next_tab_id,
             active_ws: self.active_ws,
+            queued_messages: self.message_queue.clone(),
         };
         self.persist_last_write = Some(std::time::Instant::now());
         match state::save(&self.base, &st) {

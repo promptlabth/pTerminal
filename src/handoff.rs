@@ -57,6 +57,8 @@ impl PtApp {
             file.display()
         );
         tab.term.write_input(&term::bracketed_paste(&prompt));
+        // The click asks for the Enter now, whatever else is in the box.
+        tab.term.set_draft(Default::default());
         tab.handoff_armed = Some(std::time::SystemTime::now());
         let id = tab.id;
         self.pending_submit.push((id, std::time::Instant::now() + SUBMIT_DELAY));
@@ -85,6 +87,9 @@ impl PtApp {
                 let ws = &mut self.workspaces[ws_index];
                 let old_ids: Vec<_> = ws.tabs.iter().map(|t| t.id).collect();
                 self.pending_submit.retain(|(id, _)| !old_ids.contains(id));
+                for m in self.message_queue.iter_mut().filter(|m| old_ids.contains(&m.tab_id)) {
+                    m.tab_id = id;
+                }
                 ws.tabs = vec![tab];
                 ws.active_tab = 0;
                 self.active_ws = ws_index;

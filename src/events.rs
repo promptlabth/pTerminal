@@ -109,6 +109,7 @@ impl PtApp {
         // `status` are this frame's values — an Enter must not be written into
         // a child that died in the meantime.
         self.flush_pending_submit(ctx);
+        self.type_queued_messages();
         // 6. the throttled agents.json / status.md sweep.
         self.run_housekeeping();
     }
@@ -358,6 +359,9 @@ impl PtApp {
                                 AgentStatus::Unknown => tab.status,
                                 status => status,
                             };
+                            if unseen.iter().any(|r| r.event == "UserPromptSubmit") {
+                                tab.term.set_draft(Default::default());
+                            }
                             // Task 2 (richer live status): `last_activity`
                             // only advances to "now" when `status` actually
                             // differs from the tab's prior status — see
